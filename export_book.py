@@ -245,6 +245,7 @@ def build_epub(book_id, root, title, author, texts):
     h1 { font-size: 1.35em; margin: 1.2em 0 0.9em; text-align: center; }
     p { text-indent: 2em; margin: 0.55em 0; }
     p.preserve-line, p.dialogue { text-indent: 2em; margin: 0; }
+    p.quote-start, p.preserve-line.quote-start, p.dialogue.quote-start { text-indent: 1.5em; }
     p.caption { text-align: center; text-indent: 0; break-before: avoid; }
     p.caption-standalone { text-align: center; text-indent: 0; font-size: 12pt; }
     p.caption-top { text-align: center; text-indent: 0; break-after: avoid; }
@@ -271,7 +272,7 @@ def build_epub(book_id, root, title, author, texts):
         text = refine_chapter_text(text)
         first = text.split("\n", 1)[0]
         ch_title = re.sub(r"^#\s*", "", first).strip() or f"第{i}节"
-        html = markdown.markdown(text)
+        html = adjust_opening_quote_indent(markdown.markdown(text))
         c = epub.EpubHtml(title=ch_title, file_name="chap_%04d.xhtml" % i, lang="zh")
         c.content = "<html><head><link rel='stylesheet' href='style/main.css'/></head><body>%s</body></html>" % html
         c.add_item(style)
@@ -307,6 +308,17 @@ def format_yw_html(inner):
         num, rest = m.group(1), m.group(2)
         return f'<p class="yw"><span class="yw-badge">第 {num} 条</span>{rest}</p>'
     return f'<p class="yw">{inner}</p>'
+
+
+def adjust_opening_quote_indent(html):
+    """Optically compensate opening quotes in prose, not captions or alignment blocks."""
+    pattern = re.compile(r'<p(?: class="(dialogue|preserve-line)")?>(\s*(?:<(?:strong|em|b|i)>\s*)*)“')
+
+    def replace(match):
+        classes = (match[1] + " " if match[1] else "") + "quote-start"
+        return f'<p class="{classes}">{match[2]}“'
+
+    return pattern.sub(replace, html)
 
 
 def md_to_html_simple(md_text, img_dir):
@@ -365,7 +377,7 @@ def md_to_html_simple(md_text, img_dir):
             out.append(f'<p class="sub-head">{line}</p>')
         else:
             out.append(f"<p>{line}</p>")
-    return "\n".join(out)
+    return adjust_opening_quote_indent("\n".join(out))
 
 
 async def launch_browser_headless(p):
@@ -532,6 +544,7 @@ body {{
 .subsection-title {{ font-size: 15pt; font-weight: bold; margin: 1em 0 .4em; break-after: avoid; break-inside: avoid; }}
 .img-wrap figcaption, p.caption, p.caption-top, p.caption-standalone {{ text-align: center; text-indent: 0; margin: 2mm 0 0; font-size: 12pt; }}
 p.preserve-line, p.dialogue {{ text-indent: 2em; margin: 0; }}
+p.quote-start, p.preserve-line.quote-start, p.dialogue.quote-start {{ text-indent: 1.5em; }}
 p.right {{ text-align: right; text-indent: 0; }}
 .copyright-page p {{ text-align: center; text-indent: 0; margin: 1.3em 0; }}
 .chap-header {{ break-inside: avoid; text-align: center; margin: 2mm 0 8mm 0; page-break-after: avoid; }}

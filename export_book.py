@@ -214,7 +214,7 @@ def build_markdown_files(book_id, title, texts):
     for t in refined:
         t = re.sub(r'<p class="yw">(.*?)</p>', r'> **\1**', t)
         t = re.sub(r'<p class="fang">(.*?)</p>', r'> *\1*', t)
-        t = re.sub(r'<p class="(?:right|caption|caption-top|caption-standalone|preserve-line|dialogue)">(.*?)</p>', r'\1', t)
+        t = re.sub(r'<p class="(?:right|caption|caption-top|caption-standalone|preserve-line|dialogue|subsection-title)">(.*?)</p>', r'\1', t)
         pure_chaps.append(t)
 
     pure_md_path = os.path.join(out_dir, f"{safe_title}_纯Markdown笔记版.md")
@@ -245,6 +245,7 @@ def build_epub(book_id, root, title, author, texts):
     h1 { font-size: 1.35em; margin: 1.2em 0 0.9em; text-align: center; }
     p { text-indent: 2em; margin: 0.55em 0; }
     p.preserve-line, p.dialogue { text-indent: 2em; margin: 0; }
+    p.subsection-title { text-indent: 0; text-align: left; font-size: 15pt; font-weight: bold; margin: 12pt 0 0.4em; break-after: avoid; }
     p.quote-start, p.preserve-line.quote-start, p.dialogue.quote-start { text-indent: 1.5em; }
     p.caption { text-align: center; text-indent: 0; break-before: avoid; }
     p.caption-standalone { text-align: center; text-indent: 0; font-size: 12pt; }
@@ -341,6 +342,9 @@ def md_to_html_simple(md_text, img_dir):
                         inner = previous[len('<p class="caption-top">'):-len('</p>')]
                         top_caption = f'<figcaption class="caption-top">{inner}</figcaption>'
                 out.append(f'<figure class="img-wrap">{top_caption}<img src="{uri}" alt="{fn}"/></figure>')
+            continue
+        if line.startswith('<p class="subsection-title">') and line.endswith("</p>"):
+            out.append(line)
             continue
         if line.startswith('<p class="caption-top">') and line.endswith("</p>"):
             out.append(line)
@@ -541,7 +545,7 @@ body {{
     margin: 0; position: relative; top: -14mm;
     break-after: auto; page-break-after: auto;
 }}
-.subsection-title {{ font-size: 15pt; font-weight: bold; margin: 1em 0 .4em; break-after: avoid; break-inside: avoid; }}
+.subsection-title {{ font-size: 15pt; font-weight: bold; text-indent: 0; text-align: left; margin: 12pt 0 .4em; break-after: avoid; break-inside: avoid; }}
 .img-wrap figcaption, p.caption, p.caption-top, p.caption-standalone {{ text-align: center; text-indent: 0; margin: 2mm 0 0; font-size: 12pt; }}
 p.preserve-line, p.dialogue {{ text-indent: 2em; margin: 0; }}
 p.quote-start, p.preserve-line.quote-start, p.dialogue.quote-start {{ text-indent: 1.5em; }}
@@ -552,7 +556,7 @@ h1 {{ font-size: 19.5pt; font-weight: 700; color: #18181b; margin: 0 0 3.5mm 0; 
 .chap-rule {{ width: 26mm; height: 2.5px; background: #9e2a2b; margin: 0 auto; border-radius: 2px; }}
 p {{ text-indent: 2em; margin: 0; text-align: justify; orphans: 2; widows: 2; }}
 p strong {{ font-weight: 700; color: #111315; }}
-p.sub-head {{ text-indent: 0; margin: 1.1em 0 0.5em 0; font-size: 14pt; color: #7c2d12; border-left: 3.5px solid #9e2a2b; padding-left: 3mm; page-break-after: avoid; }}
+p.sub-head {{ text-indent: 0; margin: 12pt 0 0.5em 0; font-size: 14pt; color: #7c2d12; border-left: 3.5px solid #9e2a2b; padding-left: 3mm; page-break-after: avoid; }}
 p.yw {{
     font-family: "STKaiti", "KaiTi", "Kaiti SC", "楷体", serif;
     font-size: 14.2pt; line-height: 1.88; letter-spacing: 0.02em; text-indent: 0;

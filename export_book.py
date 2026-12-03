@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
-"""WeRead Multi-Format Book Exporter (export_book.py)
+"""WeRead PDF Book Exporter (export_book.py)
 
-将已抓取的书籍章节一键导出为：
-1. 纯 Markdown 笔记版 (.md)：引用块格式，适配 Obsidian / Notion / Logseq
-2. HTML 样式版 Markdown (.md)：保留精细排版语义标签
-3. 标准 EPUB 电子书 (.epub)：双字体 CSS 排版，内嵌目录树与原书高清配图
-4. 大字号出版级精排 PDF (.pdf)：跨平台字体栈（Mac/Win/Linux），带封面、可点击目录、侧边栏书签大纲与页码
+将已抓取的书籍章节导出为精排 PDF，带封面、可点击目录、书签与页码。
 """
 import asyncio
 import base64
@@ -649,11 +645,9 @@ async def main(book_id_or_url):
             intro = m.get("intro", "")
             cover_available = m.get("cover_available", True)
 
-    print(f"\n📦 开始导出全格式电子书: 《{title}》")
-    build_markdown_files(book_id, title, texts)
-    build_epub(book_id, root, title, author, texts)
+    print(f"\n📦 开始导出 PDF: 《{title}》")
     await build_pdf(book_id, root, title, author, intro, texts, cover_available)
-    print(f"\n🎉 恭喜！全格式电子书已生成完毕，保存在: output/ 目录\n")
+    print(f"\n🎉 PDF 已生成完毕，保存在: output/ 目录\n")
     return True
 
 

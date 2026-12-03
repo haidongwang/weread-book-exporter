@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """WeRead One-Click Book Exporter (main.py)
 
-一键无损抓取并导出微信读书全格式电子书（PDF / EPUB / Markdown）
+一键无损抓取微信读书并导出精排 PDF
 
 用法:
     python main.py <微信读书网页链接或书籍ID>
@@ -49,8 +49,8 @@ async def run(raw_input, force=False):
         print("\n❌ 抓取未完成，导出终止。请检查网络或重新扫码。")
         sys.exit(1)
 
-    # 第二步：一键多格式导出
-    print("\n【步骤 2/2】正在生成精排 PDF、EPUB 与 Markdown 笔记...")
+    # 第二步：导出 PDF
+    print("\n【步骤 2/2】正在生成精排 PDF...")
     export_ok = await export_book.main(book_id)
     if not export_ok:
         print("\n❌ 导出过程遇到错误，请检查日志。")
@@ -58,7 +58,7 @@ async def run(raw_input, force=False):
 
     output_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "output"))
     print("=" * 60)
-    print(f"🎉 全部完成！导出的所有文件已保存在:\n👉 {output_dir}")
+    print(f"🎉 全部完成！导出的 PDF 已保存在:\n👉 {output_dir}")
     print("=" * 60)
 
 

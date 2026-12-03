@@ -4,7 +4,7 @@
 [![Playwright](https://img.shields.io/badge/Engine-Playwright-2EAD33.svg)](https://playwright.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-将微信读书 Web 端已购或会员书籍**无损抓取全书全文**，并一键导出为 **精排 PDF**、**标准 EPUB** 以及 **纯 Markdown 笔记（适配 Obsidian / Notion）**。
+将微信读书 Web 端已购或会员书籍**无损抓取全书全文**，并一键导出为 **精排 PDF**。
 
 自动保留原书的**目录结构、标题层级、引文/重点段落样式与高清插图**，提供舒适的大字号双字体排版，方便个人深度学习、全文检索与知识库归档。
 
@@ -26,12 +26,10 @@
 - **智能断句拼接**：自动修复因页面折行、翻页或插图穿插导致的句子中断，生成连贯自然的自然段；
 - **插图自动下载**：自动提取并下载原书全部高清配图，按阅读顺序内嵌至对应位置。
 
-### 3. 一键导出三大常用格式
+### 3. 一键导出精排 PDF
 | 导出格式 | 适用场景 | 特性说明 |
 | :--- | :--- | :--- |
 | **精排 PDF (`.pdf`)** | iPad 批注、电脑阅读、打印 | **苹方正文 + 楷体引文**大字号排版，内置封面、可点击目录页、PDF 侧边栏书签大纲 (Outline) 与页码 |
-| **标准 EPUB (`.epub`)** | Apple Books / Kindle / 阅读器 | 内嵌多字体排版样式、完整目录导航树与原书高清插图 |
-| **Markdown (`.md`)** | Obsidian / Notion / 个人知识库 | 提供**纯 Markdown 版**（引文自动转为 `>` 引用块）与**带样式标签版**，方便检索与做笔记 |
 
 ### 4. 温和抓取与防频控机制
 - **随机波动翻页**：翻页间隔延长至 8～20 秒动态随机等待，告别机械固定的秒级请求；
@@ -56,7 +54,7 @@ pip install -r requirements.txt -i https://mirrors.cloud.tencent.com/pypi/simple
 
 > ⚡ **免下载 200MB 浏览器**：代码内置了智能浏览器检测，会自动直接调用电脑自带的 **Microsoft Edge** 或 **Google Chrome**；如果系统未安装上述浏览器，可执行 `playwright install chromium` 补充下载。
 
-### 2. 一键抓取并导出全格式电子书（核心推荐）
+### 2. 一键抓取并导出 PDF（核心推荐）
 
 直接复制微信读书网页版的完整链接（支持任意已购/会员书籍）：
 
@@ -67,7 +65,7 @@ python main.py https://weread.qq.com/web/reader/3b132980813ab94eeg013129
 
 > **提示**：
 > - 首次运行时会自动弹出浏览器窗口，使用微信扫码登录一次即可。
-> - 脚本会自动完成「全书章节遍历 ➔ 原版高清封面下载 ➔ 插图下载 ➔ 精排 PDF 渲染 ➔ 双字体 EPUB 导出 ➔ Markdown 笔记生成」全流程！
+> - 脚本会自动完成「全书章节遍历 ➔ 原版高清封面下载 ➔ 插图下载 ➔ 精排 PDF 渲染」全流程！
 > - 所有文件最终保存在 `output/` 目录下。
 
 *(高级用法：如需分步运行，也可单独执行 `python crawl_weread.py <链接或ID>` 与 `python export_book.py <链接或ID>`)*
@@ -80,7 +78,7 @@ python main.py https://weread.qq.com/web/reader/3b132980813ab94eeg013129
 flowchart LR
     A["微信读书网页版\n(自动切换双栏翻页)"] --> B["底层文本与插图捕获\n逐页提取字号/字重/坐标"]
     B --> C["段落重组与清洗\n合并跨行断句 & 去重"]
-    C --> D["多格式导出引擎\nPDF / EPUB / Markdown"]
+    C --> D["PDF 导出引擎"]
 ```
 
 ---

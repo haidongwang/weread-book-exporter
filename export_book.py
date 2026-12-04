@@ -318,6 +318,60 @@ def adjust_opening_quote_indent(html):
     return pattern.sub(replace, html)
 
 
+# Inline margins work consistently in Chromium PDF printing, including versions
+# that accept text-autospace but do not space Han/Latin letter boundaries.
+PDF_MIXED_SCRIPT_SPACING_JS = r"""() => {
+    const before = document.body.textContent;
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    let node;
+    while (node = walker.nextNode()) {
+        if (!node.parentElement.closest('script, style')) nodes.push(node);
+    }
+    const blockSelector = 'p,h1,h2,h3,h4,h5,h6,figcaption,li,td,th,' +
+                          '.cover-title,.cover-author,.toc-title,.subsection-title';
+    const contexts = nodes.map(n => ({text: n.textContent, block: n.parentElement.closest(blockSelector)}));
+    const isHan = character => character && /\p{Script=Han}/u.test(character);
+    let boundaries = 0;
+    for (let index = 0; index < nodes.length; index++) {
+        const current = nodes[index];
+        if (current.parentElement.closest('[data-cjk-spacing]')) continue;
+        const text = current.textContent;
+        const block = current.parentElement.closest(blockSelector);
+        const adjacent = direction => {
+            const other = contexts[index + direction];
+            if (!block || !other || other.block !== block) return '';
+            return direction < 0 ? other.text.slice(-1) : other.text.slice(0, 1);
+        };
+        const fragment = document.createDocumentFragment();
+        let end = 0;
+        let changed = false;
+        for (const match of text.matchAll(/[A-Za-z0-9]+(?:[’'._-][A-Za-z0-9]+)*/g)) {
+            const start = match.index;
+            const finish = start + match[0].length;
+            const left = isHan(start > 0 ? text[start - 1] : adjacent(-1));
+            const right = isHan(finish < text.length ? text[finish] : adjacent(1));
+            if (!left && !right) continue;
+            fragment.append(document.createTextNode(text.slice(end, start)));
+            const span = document.createElement('span');
+            span.dataset.cjkSpacing = '';
+            span.textContent = match[0];
+            if (left) { span.classList.add('cjk-space-before'); boundaries++; }
+            if (right) { span.classList.add('cjk-space-after'); boundaries++; }
+            fragment.append(span);
+            end = finish;
+            changed = true;
+        }
+        if (changed) {
+            fragment.append(document.createTextNode(text.slice(end)));
+            current.replaceWith(fragment);
+        }
+    }
+    if (before !== document.body.textContent) throw new Error('中英文间距处理意外改变了原文');
+    return boundaries;
+}"""
+
+
 def md_to_html_simple(md_text, img_dir):
     paras = [p.strip() for p in md_text.split("\n\n") if p.strip()]
     out = []
@@ -510,7 +564,10 @@ async def build_pdf(book_id, root, title, author, intro, texts, cover_available=
 body {{
     font-family: "Source Han Serif SC", "思源宋体", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", sans-serif;
     font-size: 14pt; line-height: 1.8; letter-spacing: 0; color: #24272b; margin: 0; padding: 0;
+    text-autospace: no-autospace;
 }}
+.cjk-space-before {{ margin-inline-start: 0.125em; }}
+.cjk-space-after {{ margin-inline-end: 0.125em; }}
 @page cover {{ size: A4; margin: 0; }}
 .cover-page {{ page: cover; }}
 .cover-page img {{ display: block; width: 210mm; height: 297mm; object-fit: cover; }}
@@ -605,6 +662,7 @@ p.caption-top {{ break-after: avoid; }}
         file_url = "file:///" + os.path.abspath(html_path).replace("\\", "/")
         await page.goto(file_url, wait_until="networkidle", timeout=60000)
         await page.evaluate("() => document.fonts.ready")
+        await page.evaluate(PDF_MIXED_SCRIPT_SPACING_JS)
         await page.pdf(
             path=pdf_path,
             format="A4",

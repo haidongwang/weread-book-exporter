@@ -486,24 +486,55 @@ def is_major_heading(title):
     ))
 
 
-async def build_pdf(book_id, root, title, author, intro, texts, cover_available=True):
-    img_dir = os.path.join(root, "images")
-    cover_path = os.path.join(root, "cover.jpg")
-    cover_uri = img_to_data_uri(cover_path) if cover_available else ""
+def inline_catalog_headings(titles, catalog):
+    """Infer only unambiguous numbered descendants of an explicit chapter/section.
 
-    catalog = []
-    catalog_path = os.path.join(root, "_catalog.json")
-    if os.path.isfile(catalog_path):
-        try:
-            with open(catalog_path, encoding="utf-8") as source:
-                catalog = json.load(source)
-        except (OSError, ValueError):
-            pass
+    A flat list with titles like “一” or “1 童年” is not evidence of nesting.
+    Reset at every new chapter or unnumbered catalog heading so unrelated books
+    and later top-level sections retain their original page breaks.
+    """
+    known = {norm(title) for title in catalog}
+    flags = []
+    in_chapter = False
+    in_section = False
+    in_stages = False
+    numbers = "零〇一二三四五六七八九十百千两"
+    section = re.compile(rf"^第[{numbers}\d]+节(?:\s|$)")
+    child = re.compile(
+        rf"^(?:[{numbers}]+(?:\s+|[、．.]\s*)|\d{{1,3}}(?:\s+|[、．.]\s*)|案例[{numbers}\d]+[：:])"
+    )
+    for title in titles:
+        title = title.strip()
+        if norm(title) not in known:
+            flags.append(False)
+            continue
+        if is_major_heading(title):
+            in_chapter, in_section, in_stages = True, False, False
+            flags.append(False)
+        elif section.match(title):
+            in_section, in_stages = in_chapter, False
+            flags.append(False)
+        elif in_chapter and in_section and child.match(title):
+            flags.append(True)
+        elif in_chapter and re.search(r"(?:阶段|步骤)$", title):
+            in_section, in_stages = False, True
+            flags.append(False)
+        elif in_stages and re.match(rf"^【第[{numbers}\d]+(?:阶段|步)[：:].+】$", title):
+            flags.append(True)
+        else:
+            in_section, in_stages = False, False
+            flags.append(False)
+    return flags
 
+
+def render_pdf_chapters(texts, catalog, img_dir):
+    """Build PDF content fragments separately from browser rendering."""
     catalog_keys = {norm(label) for label in catalog if norm(label)}
+    groups = list(group_pdf_headings(texts, catalog))
+    inline_flags = inline_catalog_headings([" ".join(titles) for titles, _ in groups], catalog)
     toc_items, chap_htmls = [], []
     follow_heading = False
-    for i, (titles, body_md) in enumerate(group_pdf_headings(texts, catalog), 1):
+    for i, ((titles, body_md), inline_heading) in enumerate(zip(groups, inline_flags), 1):
         heading_only = not body_md.strip()
         ch_title = " ".join(titles)
         major_heading = is_major_heading(ch_title)
@@ -522,13 +553,22 @@ async def build_pdf(book_id, root, title, author, intro, texts, cover_available=
         is_section = norm(ch_title) in catalog_keys and re.match(
             r"^[一二三四五六七八九十百]+(?:[、．.]\s*|\s+)", ch_title
         )
-        toc_class = ' class="toc-section"' if is_section else ""
+        toc_class = ' class="toc-section"' if is_section or inline_heading else ""
         toc_items.append(
             f'<li{toc_class}><a href="#chap-{i}">'
             f'<span class="toc-num">{len(toc_items) + 1:02d}</span>'
             f'<span class="toc-title">{escape(ch_title)}</span>'
             f'</a></li>'
         )
+        if inline_heading:
+            # A catalog entry can be a small heading. Keep its TOC destination,
+            # but do not emit a chapter wrapper/header that forces a new page.
+            chap_htmls.append(
+                f'{decoration_html}<div class="subsection-title" id="chap-{i}">{heading_html}</div>\n{body_html}'
+            )
+            if not heading_only:
+                follow_heading = False
+            continue
         chapter_class = "chapter copyright-page" if ch_title == "版权信息" else "chapter"
         if follow_heading and not major_heading:
             chapter_class += " continue-page"
@@ -545,6 +585,25 @@ async def build_pdf(book_id, root, title, author, intro, texts, cover_available=
             f'<div class="chap-rule"></div>'
             f'</div>\n{body_html}</section>'
         )
+
+    return toc_items, chap_htmls
+
+
+async def build_pdf(book_id, root, title, author, intro, texts, cover_available=True):
+    img_dir = os.path.join(root, "images")
+    cover_path = os.path.join(root, "cover.jpg")
+    cover_uri = img_to_data_uri(cover_path) if cover_available else ""
+
+    catalog = []
+    catalog_path = os.path.join(root, "_catalog.json")
+    if os.path.isfile(catalog_path):
+        try:
+            with open(catalog_path, encoding="utf-8") as source:
+                catalog = json.load(source)
+        except (OSError, ValueError):
+            pass
+
+    toc_items, chap_htmls = render_pdf_chapters(texts, catalog, img_dir)
 
     cover_html = (
         f'<div class="cover-page"><img src="{cover_uri}" alt="封面"/></div>'

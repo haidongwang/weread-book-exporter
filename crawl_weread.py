@@ -19,6 +19,8 @@ import os
 import random
 import re
 import sys
+import shutil
+import tempfile
 import time
 import urllib.request
 from urllib.parse import urlsplit
@@ -65,6 +67,178 @@ def save_crawl_state(book_dir, state):
         print(f"⚠️ 保存状态失败: {e}")
 
 
+
+def plan_resume(catalog, titles):
+    """Replay the last enclosing catalog chapter; never assume its tail is complete.
+
+    Older captures split a catalog heading into a number and a name, then save
+    smaller headings absent from the catalog. Only exact normalized matches of
+    one to three adjacent headings establish an anchor; substring matches would
+    mistake headings such as “1” or “套利” for unrelated catalog entries.
+    """
+    if not titles:
+        return 0, 0
+    keys = [norm(label) for label in catalog]
+    if len(set(keys)) != len(keys):
+        raise ValueError("目录有同名条目，无法从旧章节标题安全定位")
+    anchors = []
+    previous = -1
+    i = 0
+    while i < len(titles):
+        for width in range(1, min(3, len(titles) - i) + 1):
+            key = norm("".join(titles[i:i + width]))
+            if key in keys and keys.index(key) > previous:
+                previous = keys.index(key)
+                anchors.append((previous, i))
+                i += width
+                break
+        else:
+            i += 1
+    if not anchors:
+        raise ValueError("已保存章节无法与当前目录匹配，已保留进度，拒绝从头覆盖")
+    return anchors[-1]
+
+
+def catalog_anchors(catalog, titles):
+    """Match exact headings in order, allowing legacy number/name fragments."""
+    keys = [norm(re.sub(r"\[\d+\]", "", label)) for label in catalog]
+    anchors = []
+    previous = -1
+    i = 0
+    while i < len(titles):
+        for width in range(1, min(3, len(titles) - i) + 1):
+            key = norm(re.sub(r"\[\d+\]", "", "".join(titles[i:i + width])))
+            candidates = [j for j in range(previous + 1, len(keys)) if keys[j] == key]
+            if candidates:
+                previous = candidates[0]
+                anchors.append((previous, i))
+                i += width
+                break
+        else:
+            i += 1
+    return anchors
+
+
+def missing_catalog_entries(catalog, titles):
+    reached = {index for index, _ in catalog_anchors(catalog, titles)}
+    return [i for i, title in enumerate(catalog)
+            if i not in reached and title.strip() != "扉页"]
+
+
+def catalog_gap(catalog, index, text, style, previous_title=""):
+    """A real heading for a later entry must not silently skip the next one."""
+    if style != "title" or not 0 <= index < len(catalog):
+        return None
+    keys = [norm(label) for label in catalog]
+    candidates = [norm(text)]
+    if previous_title:
+        candidates.append(norm(previous_title + text))
+    if keys[index] in candidates:
+        return None
+    matches = [i for i in range(index + 1, len(keys)) if keys[i] in candidates]
+    if matches and min(matches) > index + 1:
+        return index + 1, min(matches)
+    return None
+
+
+def resume_before_missing(catalog, titles):
+    """Replay the last known chapter before the first hole, not the book's tail."""
+    missing = missing_catalog_entries(catalog, titles)
+    if not missing:
+        return None
+    first = missing[0]
+    before = [(index, start) for index, start in catalog_anchors(catalog, titles)
+              if index < first]
+    return before[-1] if before else (first, 0)
+
+
+def make_gap_checkpoint(catalog, titles, index):
+    # Keep only old chapters preceding the missing entry. A legacy cache may
+    # already contain later chapters; retain them on disk until replay succeeds.
+    after = [start for entry, start in catalog_anchors(catalog, titles) if entry >= index]
+    keep = min(after) if after else len(titles)
+    return {"catalog_index": index, "catalog_title": catalog[index],
+            "keep_count": keep, "last_saved_title": titles[keep - 1] if keep else ""}
+
+
+def valid_gap_checkpoint(checkpoint, catalog, titles):
+    index = checkpoint.get("catalog_index", -1)
+    keep = checkpoint.get("keep_count", -1)
+    return (isinstance(index, int) and isinstance(keep, int)
+            and 0 <= index < len(catalog) and 0 <= keep <= len(titles)
+            and checkpoint.get("catalog_title") == catalog[index]
+            and checkpoint.get("last_saved_title") == (titles[keep - 1] if keep else ""))
+
+
+class ResumeCapture:
+    """Stage a replay without changing the old chapters or checkpoint on failure."""
+
+    def __init__(self, book_dir, keep_count):
+        self.book_dir = book_dir
+        self.keep_count = keep_count
+        self.root = tempfile.mkdtemp(prefix=".resume-", dir=book_dir)
+        self.md_dir = os.path.join(self.root, "chapters")
+        self.raw_dir = os.path.join(self.root, "raw")
+        os.makedirs(self.md_dir)
+        os.makedirs(self.raw_dir)
+
+    def publish(self):
+        state = get_crawl_state(self.root)
+        count = state["saved_chapter_count"]
+        original_raw = os.path.join(self.book_dir, "raw")
+        original_md = os.path.join(self.book_dir, "chapters")
+        # Store exact chapter snapshots, so raw-page overlap from a replay never
+        # creates duplicate paragraphs during automatic chapter recovery.
+        for index in range(1, self.keep_count + 1):
+            name = f"{index:04d}"
+            with open(os.path.join(original_raw, f"chap_{name}.json"), encoding="utf-8") as f:
+                record = json.load(f)
+            with open(os.path.join(original_md, name + ".md"), encoding="utf-8") as f:
+                record["markdown"] = f.read()
+            with open(os.path.join(self.raw_dir, f"chap_{name}.json"), "w", encoding="utf-8") as f:
+                json.dump(record, f, ensure_ascii=False)
+        for index in range(1, count + 1):
+            with open(os.path.join(self.raw_dir, f"chap_{index:04d}.json"), encoding="utf-8") as f:
+                record = json.load(f)
+            if not record.get("markdown"):
+                raise ValueError("续抓章节快照不完整，保留旧进度")
+        for directory, destination in ((self.md_dir, original_md), (self.raw_dir, original_raw)):
+            for name in sorted(os.listdir(directory)):
+                os.replace(os.path.join(directory, name), os.path.join(destination, name))
+        # Remove only the superseded numbered tail, after the replacement exists.
+        for directory, pattern in ((original_md, r"(\d+)\.md"),
+                                   (original_raw, r"chap_(\d+)\.json")):
+            for name in os.listdir(directory):
+                match = re.fullmatch(pattern, name)
+                if match and int(match[1]) > count:
+                    os.remove(os.path.join(directory, name))
+        state["chapter_snapshots"] = True
+        save_crawl_state(self.book_dir, state)
+        self.close()
+
+    def close(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def restore_chapter_snapshots(book_dir):
+    """Prefer exact saved chapters to replay-overlapping page captures."""
+    state = get_crawl_state(book_dir)
+    if not state.get("chapter_snapshots"):
+        return None
+    records = []
+    for index in range(1, state.get("saved_chapter_count", 0) + 1):
+        path = os.path.join(book_dir, "raw", f"chap_{index:04d}.json")
+        with open(path, encoding="utf-8") as f:
+            record = json.load(f)
+        if not record.get("markdown"):
+            raise ValueError("章节快照不完整，拒绝从重叠页面恢复")
+        records.append(record)
+    for index, record in enumerate(records, 1):
+        with open(os.path.join(book_dir, "chapters", f"{index:04d}.md"), "w", encoding="utf-8") as f:
+            f.write(record["markdown"])
+    return len(records)
+
+
 def rebuild_chapters_from_raw(book_id):
     """
     从 raw/page_*.json 中恢复并重新生成所有章节 chapters/*.md 与 raw/chap_*.json
@@ -78,6 +252,10 @@ def rebuild_chapters_from_raw(book_id):
 
     if not os.path.isdir(raw_dir):
         return 0
+
+    restored = restore_chapter_snapshots(book_dir)
+    if restored is not None:
+        return restored
 
     page_files = sorted([f for f in os.listdir(raw_dir) if f.startswith("page_") and f.endswith(".json")])
     if not page_files:
@@ -711,6 +889,55 @@ def copyright_body_line(lines, centered_copyright):
     return None
 
 
+
+def semantic_front_matter_line(lines, previous_blocks, next_title):
+    """Fallback for Canvas text without measurable bounds, not ordinary prose.
+
+    Require a named front-matter catalog slot, copyright metadata, its closing
+    declaration, and an unmistakable quotation/dedication start. Legal notes
+    after the declaration remain copyright content.
+    """
+    if not re.match(r"^(?:文前|题记|献词|献辞|献给|卷首语|引言)(?:$|[\s：:])", next_title):
+        return None
+    preceding = [block.get("text", "") for block in previous_blocks
+                 if block.get("type") == "line"]
+    metadata = sum(bool(re.match(r"^(?:书名|作者|出版时间|出品时间|出版社|ISBN)[：:]", text))
+                   for text in preceding)
+    ended = any(re.search(r"版权所有.{0,6}侵权必究", text) for text in preceding)
+    for index, line in enumerate(lines):
+        text = line.get("text", "").strip()
+        if re.match(r"^(?:书名|作者|出版时间|出品时间|出版社|ISBN)[：:]", text):
+            metadata += 1
+        if re.search(r"版权所有.{0,6}侵权必究", text):
+            ended = True
+            continue
+        if not ended or metadata < 2:
+            continue
+        if re.match(r"^(?:特别说明|版权说明|法律声明|声明|注[：:]|本书|未经|保留|所有)", text):
+            # Legal notes may themselves contain quotations. Don't infer an end
+            # from a quote later inside that paragraph.
+            return None
+        if text.startswith(("“", "「", "『", '"', "献给", "谨以", "谨将")):
+            return line
+        if next_title.strip() in ("引言", "文前", "题记", "卷首语"):
+            # Some books omit opening quotation marks and show only a short
+            # epigraph followed by an attribution, e.g. “——血液科医生”.
+            quote_lines = []
+            for following in lines[index:index + 5]:
+                following_text = following.get("text", "").strip()
+                if re.match(r"^[—－-]{2}\s*[^。！？!?]{2,30}$", following_text):
+                    if (quote_lines and sum(map(len, quote_lines)) <= 180
+                            and all(not re.match(
+                                r"^(?:特别说明|版权说明|法律声明|声明|注[：:]|本书|未经|保留|所有)",
+                                quote_line) for quote_line in quote_lines)):
+                        return line
+                    break
+                if following.get("cls") == "title" or not following_text:
+                    break
+                quote_lines.append(following_text)
+    return None
+
+
 def untitled_front_boundary(lines, images, centered_copyright):
     if not centered_copyright or copyright_layout(lines) != "left" or not images:
         return None
@@ -1185,12 +1412,14 @@ async def read_front_page_metadata(page, title):
                 await page.click("button.readerControls_item.catalog", timeout=3000)
 
 
-def advance_catalog(catalog, index, text, style):
+def advance_catalog(catalog, index, text, style, previous_title=""):
     """Advance one entry in reading order, including repeated labels."""
     next_index = index + 1
     if next_index >= len(catalog):
         return index
     key = norm(text)
+    if style == "title" and norm(previous_title + text) == norm(catalog[next_index]):
+        return next_index
     if key == norm(catalog[next_index]) and (style == "title" or len(key) >= 2):
         return next_index
     return index
@@ -1268,10 +1497,25 @@ async def main(book_id_or_url, force=False, metadata_only=False):
         existing_mds = sorted([f for f in os.listdir(md_dir) if f.endswith(".md")])
         state = get_crawl_state(book_dir)
 
+    cached_catalog_path = os.path.join(book_dir, "_catalog.json")
+    if state.get("completed") and os.path.exists(cached_catalog_path):
+        with open(cached_catalog_path, encoding="utf-8") as f:
+            cached_catalog = json.load(f)
+        cached_titles = []
+        for name in existing_mds:
+            with open(os.path.join(md_dir, name), encoding="utf-8") as f:
+                first_line = f.readline().strip()
+            cached_titles.append(first_line.lstrip("# "))
+        missing = missing_catalog_entries(cached_catalog, cached_titles)
+        if missing:
+            state["completed"] = False
+            print("⚠️ 已完成缓存的目录校验发现缺章，不能直接导出：" +
+                  "、".join(cached_catalog[i] for i in missing[:5]))
+
     # 2. 全书已完成抓取且未指定 --force 时，直接复用已有数据
     if state.get("completed") and existing_mds and not force and not metadata_only:
         print(f"📖 检测到书籍《{book_id}》此前已完整抓取（共 {len(existing_mds)} 章）。")
-        print("⏩ 自动跳过重复抓取，直接复用已有数据进入后续多格式导出流程。")
+        print("⏩ 自动跳过重复抓取，直接复用已有数据进入后续 PDF 导出流程。")
         print("💡 如需强制重新完整抓取，可在命令行传入 --force 参数。\n")
         download_all_images(raw_dir, img_dir)
         return True
@@ -1402,39 +1646,33 @@ async def main(book_id_or_url, force=False, metadata_only=False):
             except Exception:
                 pass
 
-        if completed_titles and len({norm(label) for label in catalog}) != len(catalog):
-            print("⚠️ 目录有同名条目，无法从旧章节标题安全定位。请先备份书籍缓存目录，再重新抓取。")
+        try:
+            resume_cat_idx, keep_count = ((0, 0) if force else
+                                           plan_resume(catalog, completed_titles))
+        except ValueError as exc:
+            print(f"⚠️ {exc}。")
             await ctx.close()
             return False
-
-        resume_cat_idx = 0
-        if completed_titles and catalog:
-            last_done_norm = norm(completed_titles[-1])
-            for ci, cat in enumerate(catalog):
-                if norm(cat) == last_done_norm or last_done_norm.startswith(norm(cat)):
-                    resume_cat_idx = ci + 1
-                    break
-            if resume_cat_idx >= n:
-                print(f"🎉 目录所有 {n} 个章节此前均已全部抓取完成！")
-                save_crawl_state(book_dir, {
-                    "book_id": book_id,
-                    "completed": True,
-                    "saved_chapter_count": len(completed_titles),
-                    "total_words": state.get("total_words", 0)
-                })
-                await ctx.close()
-                download_all_images(raw_dir, img_dir)
-                return True
-
-        if resume_cat_idx > 0 and n > 0:
-            print("\n" + "="*55)
-            print(f"🔄 检测到未完成进度，执行【真·断点续传】：")
-            print(f"   - 历史已完成: {len(completed_titles)} 卷/章 (已落盘至 chapters/ 目录)")
-            print(f"   - 续跑跳转点: 目录第 {resume_cat_idx + 1}/{n} 项《{catalog[resume_cat_idx]}》")
-            print("="*55 + "\n", flush=True)
-            nav_idx = min(resume_cat_idx, n - 1)
-        else:
-            nav_idx = 0
+        if completed_titles and not force:
+            gap_checkpoint = state.get("catalog_gap", {})
+            if valid_gap_checkpoint(gap_checkpoint, catalog, completed_titles):
+                resume_cat_idx = gap_checkpoint["catalog_index"]
+                keep_count = gap_checkpoint["keep_count"]
+            else:
+                # Missing trailing entries are expected in an incomplete crawl;
+                # only rewind when a later saved chapter proves an internal hole.
+                anchors = catalog_anchors(catalog, completed_titles)
+                reached = max((i for i, _ in anchors), default=-1)
+                if any(i < reached for i in missing_catalog_entries(catalog, completed_titles)):
+                    resume_cat_idx, keep_count = resume_before_missing(catalog, completed_titles)
+        original_titles = list(completed_titles)
+        replaying = bool(completed_titles)
+        nav_idx = resume_cat_idx
+        if replaying:
+            print("\n🔄 检测到未完成进度，执行断点续抓：")
+            print(f"   - 已保存 {len(completed_titles)} 个章节，保留前 {keep_count} 个")
+            print(f"   - 从目录第 {nav_idx + 1}/{n} 项《{catalog[nav_idx]}》章首重新抓取")
+            print("   - 暂存重抓内容，跨过旧断点所在大章后再替换，防止漏字或重复")
 
         # 平稳导航至目标章节（首章或续跑断点）
         if n > 0:
@@ -1454,6 +1692,12 @@ async def main(book_id_or_url, force=False, metadata_only=False):
         # 等待首屏渲染稳定后再清空/重置缓冲区，确保首页 100% 捕获
         await wait_stable_chars(page, timeout=5.0)
 
+        original_md_dir, original_raw_dir = md_dir, raw_dir
+        capture = ResumeCapture(book_dir, keep_count) if replaying else None
+        checkpoint_dir = capture.root if capture else book_dir
+        if capture:
+            md_dir, raw_dir = capture.md_dir, capture.raw_dir
+        completed_titles = completed_titles[:keep_count] if replaying else []
         cur_title = catalog[nav_idx] if catalog and nav_idx < len(catalog) else "扉页"
         catalog_keys = {norm(title) for title in catalog}
         seen_titles = set(completed_titles + [cur_title])
@@ -1463,14 +1707,19 @@ async def main(book_id_or_url, force=False, metadata_only=False):
         stale = 0
         catalog_index = nav_idx
         crawl_completed = False
+        saved_titles = list(completed_titles)
+        detected_gap = None
         seen_page_sigs = set()
         previous_spread = None
         transparent_image_cache = {}
         centered_copyright = False
 
-        raw_pages = sorted([f for f in os.listdir(raw_dir) if f.startswith("page_") and f.endswith(".json")])
-        start_step = len(raw_pages) if resume_cat_idx > 0 else 0
-        total_words_accum = state.get("total_words", 0) if resume_cat_idx > 0 else 0
+        raw_pages = sorted([f for f in os.listdir(original_raw_dir) if f.startswith("page_") and f.endswith(".json")])
+        start_step = max([int(f[5:-5]) + 1 for f in raw_pages] or [0]) if replaying else 0
+        total_words_accum = 0
+        for index in range(1, len(completed_titles) + 1):
+            with open(os.path.join(original_raw_dir, f"chap_{index:04d}.json"), encoding="utf-8") as f:
+                total_words_accum += json.load(f).get("text_len", 0)
         t_start = time.time()
         long_pause_at = next_long_pause_at(start_step)
         stop_reason = ""
@@ -1558,6 +1807,16 @@ async def main(book_id_or_url, force=False, metadata_only=False):
                 centered_copyright = centered_copyright or copyright_layout(lines) == "center"
                 boundary = untitled_front_boundary(lines, side_images, centered_copyright)
                 copyright_entries = [i for i, label in enumerate(catalog) if label == "版权信息"]
+                copyright_in_spread = any(
+                    row.get("cls") == "title" and norm(row.get("text", "")) == norm("版权信息")
+                    for row in lines
+                )
+                if ((cur_title == "版权信息" or copyright_in_spread) and first_body is None
+                        and len(copyright_entries) == 1
+                        and copyright_entries[0] + 1 < len(catalog)):
+                    first_body = semantic_front_matter_line(
+                        lines, buf, catalog[copyright_entries[0] + 1]
+                    )
                 if ((first_body is not None or boundary is not None)
                         and len(copyright_entries) == 1
                         and copyright_entries[0] + 1 < len(catalog)):
@@ -1592,7 +1851,21 @@ async def main(book_id_or_url, force=False, metadata_only=False):
                     txt = ln["text"].strip()
                     step_words += len(txt)
 
-                    next_index = advance_catalog(catalog, catalog_index, txt, ln["cls"])
+                    heading_prefix = cur_title if captured_heading and not buf else ""
+                    gap = catalog_gap(catalog, catalog_index, txt, ln["cls"], heading_prefix)
+                    if gap:
+                        missing_index, found_index = gap
+                        detected_gap = missing_index
+                        stop_reason = (f"目录跳章：应先抓取《{catalog[missing_index]}》，"
+                                       f"却读到《{catalog[found_index]}》；已停止并记录补抓位置")
+                        print(f"⚠️ {stop_reason}", flush=True)
+                        # A split number for the future chapter is not content.
+                        if not buf:
+                            captured_heading = False
+                        break
+
+                    next_index = advance_catalog(catalog, catalog_index, txt, ln["cls"],
+                                                 cur_title if captured_heading and not buf else "")
                     if next_index != catalog_index:
                         catalog_index = next_index
                         matched_title, remainder = catalog[catalog_index], ""
@@ -1601,6 +1874,14 @@ async def main(book_id_or_url, force=False, metadata_only=False):
                         if (matched_title and catalog_index + 1 < len(catalog)
                                 and matched_title == catalog[catalog_index + 1]):
                             catalog_index += 1
+
+                    if (matched_title and captured_heading and not buf
+                            and ln["cls"] == "title"
+                            and norm(cur_title + txt) == norm(matched_title)):
+                        seen_titles.discard(cur_title)
+                        cur_title = matched_title
+                        seen_titles.add(cur_title)
+                        continue
 
                     # A heading may span separate Canvas batches. Join it
                     # before the chapter boundary commits either fragment.
@@ -1637,10 +1918,12 @@ async def main(book_id_or_url, force=False, metadata_only=False):
                             with open(os.path.join(md_dir, "%04d.md" % saved_idx), "w", encoding="utf-8") as f:
                                 f.write(body)
                             with open(os.path.join(raw_dir, "chap_%04d.json" % saved_idx), "w", encoding="utf-8") as f:
-                                json.dump({"title": cur_title, "images": im_list, "text_len": txt_len}, f, ensure_ascii=False)
+                                json.dump({"title": cur_title, "images": im_list, "text_len": txt_len, "markdown": body}, f, ensure_ascii=False)
+                            saved_titles.append(cur_title)
                             print(f"\n  💾 [章节实时落盘] [{saved_idx:02d}] 《{cur_title}》已保存至 chapters/{saved_idx:04d}.md ({txt_len} 字)", flush=True)
-                            save_crawl_state(book_dir, {
+                            save_crawl_state(checkpoint_dir, {
                                 "book_id": book_id,
+                                "chapter_snapshots": True,
                                 "completed": False,
                                 "last_step": step,
                                 "saved_chapter_count": saved_idx,
@@ -1672,6 +1955,11 @@ async def main(book_id_or_url, force=False, metadata_only=False):
                                 "preserve_line": ln.get("preserve_line", False)}
                     buf.append(line_blk)
                     page_blocks.append(line_blk)
+
+                if detected_gap is not None:
+                    break
+            if detected_gap is not None:
+                break
 
             total_words_accum += step_words
 
@@ -1713,11 +2001,22 @@ async def main(book_id_or_url, force=False, metadata_only=False):
             with open(os.path.join(md_dir, "%04d.md" % saved_idx), "w", encoding="utf-8") as f:
                 f.write(body)
             with open(os.path.join(raw_dir, "chap_%04d.json" % saved_idx), "w", encoding="utf-8") as f:
-                json.dump({"title": cur_title, "images": im_list, "text_len": txt_len}, f, ensure_ascii=False)
+                json.dump({"title": cur_title, "images": im_list, "text_len": txt_len, "markdown": body}, f, ensure_ascii=False)
+            saved_titles.append(cur_title)
             print(f"\n  💾 [末章落盘] [{saved_idx:02d}] 《{cur_title}》已写入 chapters/{saved_idx:04d}.md ({txt_len} 字)", flush=True)
 
-        save_crawl_state(book_dir, {
+        missing = missing_catalog_entries(catalog, saved_titles)
+        if crawl_completed and missing:
+            crawl_completed = False
+            stop_reason = "目录完整性校验未通过，缺少：" + "、".join(catalog[i] for i in missing[:5])
+            print(f"⚠️ {stop_reason}", flush=True)
+        gap_checkpoint = (make_gap_checkpoint(catalog, saved_titles, detected_gap)
+                          if detected_gap is not None else {})
+
+        save_crawl_state(checkpoint_dir, {
             "book_id": book_id,
+            "chapter_snapshots": True,
+            "catalog_gap": gap_checkpoint,
             "completed": crawl_completed,
             "last_step": step,
             "saved_chapter_count": saved_idx,
@@ -1726,6 +2025,23 @@ async def main(book_id_or_url, force=False, metadata_only=False):
             "total_words": total_words_accum,
             "stop_reason": stop_reason,
         })
+
+        if capture:
+            if crawl_completed or catalog_index > nav_idx:
+                capture.publish()
+                print("✅ 续抓已越过旧断点所在大章，已替换重抓内容。", flush=True)
+            else:
+                capture.close()
+                if detected_gap is not None:
+                    preserved_state = dict(state)
+                    preserved_state.update(completed=False,
+                                           catalog_gap=make_gap_checkpoint(catalog, original_titles, detected_gap),
+                                           stop_reason=stop_reason)
+                    save_crawl_state(book_dir, preserved_state)
+                saved_idx = state.get("saved_chapter_count", len(existing_chap_files))
+                total_words_accum = state.get("total_words", 0)
+                print("⚠️ 尚未完整重抓旧断点所在大章，原章节和进度保持不变，请重新运行。", flush=True)
+            md_dir, raw_dir = original_md_dir, original_raw_dir
 
         print(f"\n" + "="*50)
         status = "抓取完成" if crawl_completed else "抓取未完成，已保留本地进度"

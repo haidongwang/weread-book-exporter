@@ -33,7 +33,7 @@ def print_banner():
     """)
 
 
-async def run(raw_input, force=False):
+async def run(raw_input, force=False, batch_pdf=False):
     book_id = crawl_weread.extract_book_id(raw_input)
     if not book_id:
         print("❌ 错误: 请输入有效的微信读书网页链接或书籍 ID！")
@@ -51,7 +51,7 @@ async def run(raw_input, force=False):
 
     # 第二步：导出 PDF
     print("\n【步骤 2/2】正在生成精排 PDF...")
-    export_ok = await export_book.main(book_id)
+    export_ok = await export_book.main(book_id, batch_pdf=batch_pdf)
     if not export_ok:
         print("\n❌ 导出过程遇到错误，请检查日志。")
         sys.exit(1)
@@ -79,4 +79,4 @@ if __name__ == "__main__":
     else:
         user_input = args[0].strip()
 
-    asyncio.run(run(user_input, force=force_flag))
+    asyncio.run(run(user_input, force=force_flag, batch_pdf="--batch-pdf" in sys.argv))

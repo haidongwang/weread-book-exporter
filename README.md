@@ -118,3 +118,18 @@ python export_article.py 'https://mp.weixin.qq.com/s/3Rtx1DJO39fufx4YNC2xzQ'
 ```
 
 公众号原文链接无需登录微信读书。程序读取文章标题、公众号名称、作者、发表时间、发表地点和正文，页面未显示的发表信息会留空。文章使用单栏版式，保存为 `output_articles/<文章标题>.pdf`。使用微信读书文章 ID 或微信读书链接时，仍通过微信读书阅读页导出。
+
+### 大书分批导出 PDF（可选）
+
+默认仍整本一次导出。图片较多、整本导出内存不足时，可添加 `--batch-pdf`：
+
+```bash
+python -m pip install -r requirements.txt
+python export_book.py <链接或ID> --batch-pdf
+# 抓取完成后自动分批导出：
+python main.py <链接或ID> --batch-pdf
+```
+
+按章节边界分组，每批约最多 10 个页面级章节或 100 张图片；标题与后文连续排版时保持同组。
+单个章节不会被强行拆开，可能超过这些软限制。封面与目录只出现一次，最终合并为一本 PDF，保留书签并修复跨批目录链接。
+沿用现有字号、行距、页边距及不显示页码的设置。临时批次自动清理；仅在全部生成并合并成功后替换最终文件。

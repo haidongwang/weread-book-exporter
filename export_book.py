@@ -3,6 +3,7 @@
 
 将已抓取的书籍章节导出为精排 PDF，带封面、可点击目录、书签与页码。
 """
+import argparse
 import asyncio
 import base64
 import hashlib
@@ -11,6 +12,8 @@ import json
 import os
 import re
 import sys
+import tempfile
+from pathlib import Path
 
 from playwright.async_api import async_playwright
 
@@ -589,7 +592,123 @@ def render_pdf_chapters(texts, catalog, img_dir):
     return toc_items, chap_htmls
 
 
-async def build_pdf(book_id, root, title, author, intro, texts, cover_available=True):
+BATCH_LINK_BASE = "https://weread-export.invalid/"
+
+
+def partition_pdf_chapters(parts, max_chapters=10, max_images=100):
+    """Split only before page-level chapters; keep continuation chains intact.
+
+    A single chapter is never split, even when it exceeds the soft limits.
+    """
+    batches, current = [], []
+    chapters = images = 0
+    for part in parts:
+        page_start = part.startswith('<section class="chapter') and "continue-page" not in part.split(">", 1)[0]
+        previous_follows = current and "heading-followed" in current[-1].split(">", 1)[0]
+        count = part.count("<img ")
+        if current and page_start and not previous_follows and (chapters >= max_chapters or images + count > max_images):
+            batches.append(current)
+            current, chapters, images = [], 0, 0
+        current.append(part)
+        chapters += int(page_start)
+        images += count
+    if current:
+        batches.append(current)
+    return batches
+
+
+def merge_pdf_batches(paths, output_path):
+    """Import pages/outlines and turn cross-batch TOC URIs into local links."""
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import ArrayObject, NameObject
+
+    writer = PdfWriter()
+    readers = []
+    targets = {}
+    offset = 0
+    for path in paths:
+        reader = PdfReader(path)
+        readers.append(reader)
+        for name, dest in reader.named_destinations.items():
+            targets[str(name).lstrip("/")] = (offset + reader.get_destination_page_number(dest), dest)
+        writer.append(reader, import_outline=True)
+        offset += len(reader.pages)
+    for page in writer.pages:
+        for ref in page.get("/Annots", []):
+            annotation = ref.get_object()
+            action = annotation.get("/A")
+            if not action:
+                continue
+            action = action.get_object()
+            uri = str(action.get("/URI", ""))
+            if not uri.startswith(BATCH_LINK_BASE):
+                continue
+            anchor = uri[len(BATCH_LINK_BASE):]
+            if anchor not in targets:
+                raise RuntimeError(f"分批 PDF 缺少目录目标: {anchor}")
+            number, dest = targets[anchor]
+            annotation[NameObject("/Dest")] = ArrayObject([
+                writer.pages[number].indirect_reference, *dest.dest_array[1:]
+            ])
+            del annotation["/A"]
+    # Replace the final file only after a successful complete merge.
+    temporary = str(output_path) + ".merging"
+    try:
+        with open(temporary, "wb") as output:
+            writer.write(output)
+        os.replace(temporary, output_path)
+    finally:
+        writer.close()
+        if os.path.exists(temporary):
+            os.remove(temporary)
+
+
+async def print_pdf_page(browser, html_path, pdf_path):
+    page = await browser.new_page()
+    try:
+        await page.goto(Path(html_path).resolve().as_uri(), wait_until="networkidle", timeout=60000)
+        await page.evaluate("() => document.fonts.ready")
+        await page.evaluate(PDF_MIXED_SCRIPT_SPACING_JS)
+        await page.pdf(path=str(pdf_path), format="A4", print_background=True,
+                       display_header_footer=False, prefer_css_page_size=True,
+                       tagged=True, outline=True)
+    finally:
+        await page.close()
+
+
+async def build_pdf_in_batches(document, parts, output_path, output_dir):
+    try:
+        import pypdf  # noqa: F401
+    except ImportError as error:
+        raise RuntimeError("分批导出需要 pypdf，请先运行：python -m pip install -r requirements.txt") from error
+    batches = partition_pdf_chapters(parts)
+    # Keep one cover/info/TOC, then independently print chapter groups.
+    head, rest = document.split('<body>', 1)
+    front, _ = rest.split('<!-- PDF_CHAPTERS -->', 1)
+    front = re.sub(r'href="#(chap-\d+)"',
+                   lambda m: f'href="{BATCH_LINK_BASE}{m[1]}"', front)
+    with tempfile.TemporaryDirectory(prefix="pdf-batches-", dir=output_dir) as temp:
+        paths = []
+        async with async_playwright() as playwright:
+            browser = await launch_browser_headless(playwright)
+            try:
+                for index, content in enumerate([front, *["".join(b) for b in batches]]):
+                    anchors = re.findall(r'id="(chap-\d+)"', content)
+                    # Chromium emits named PDF destinations for these local links.
+                    # Zero-size transparent probes do not affect page layout.
+                    probes = ''.join(f'<a style="position:fixed;font-size:0;opacity:0" href="#{a}">.</a>' for a in anchors)
+                    path = Path(temp) / f"{index:04d}"
+                    path.with_suffix('.html').write_text(
+                        head + '<body>' + content + probes + '</body></html>', encoding='utf-8')
+                    print(f"📄 分批导出 {index + 1}/{len(batches) + 1}", flush=True)
+                    await print_pdf_page(browser, path.with_suffix('.html'), path.with_suffix('.pdf'))
+                    paths.append(path.with_suffix('.pdf'))
+            finally:
+                await browser.close()
+        merge_pdf_batches(paths, output_path)
+
+
+async def build_pdf(book_id, root, title, author, intro, texts, cover_available=True, batch_pdf=False):
     img_dir = os.path.join(root, "images")
     cover_path = os.path.join(root, "cover.jpg")
     cover_uri = img_to_data_uri(cover_path) if cover_available else ""
@@ -667,7 +786,10 @@ p.right {{ text-align: right; text-indent: 0; }}
 h1 {{ font-size: 19.5pt; font-weight: 700; color: #18181b; margin: 0 0 3.5mm 0; }}
 .chap-rule {{ width: 26mm; height: 2.5px; background: #9e2a2b; margin: 0 auto; border-radius: 2px; }}
 p {{ text-indent: 2em; margin: 0; text-align: justify; orphans: 2; widows: 2; }}
-p strong {{ font-weight: 700; color: #111315; }}
+p strong, p b {{ font-weight: 600; color: #111315; }}
+.subsection-title strong, .subsection-title b,
+p.sub-head strong, p.sub-head b,
+.chap-header strong, .chap-header b {{ font-weight: 700; }}
 p.sub-head {{ text-indent: 0; margin: 12pt 0 0.5em 0; font-size: 14pt; color: #7c2d12; border-left: 3.5px solid #9e2a2b; padding-left: 3mm; page-break-after: avoid; }}
 p.yw {{
     font-family: "STKaiti", "KaiTi", "Kaiti SC", "楷体", serif;
@@ -705,41 +827,33 @@ p.caption-top {{ break-after: avoid; }}
     <div class="toc-header"><h2>目 录</h2><div class="toc-sub">CONTENTS</div></div>
     <ul class="toc-list">{''.join(toc_items)}</ul>
 </div>
-{''.join(chap_htmls)}
+{'<!-- PDF_CHAPTERS -->' if batch_pdf else ''.join(chap_htmls)}
 </body>
 </html>"""
 
     safe = re.sub(r'[<>:"/\\|?*]', "_", title) or book_id
     html_path = os.path.join(BASE, "output", f"_temp_{book_id}.html")
     pdf_path = os.path.join(BASE, "output", f"{safe}.pdf")
-    with open(html_path, "w", encoding="utf-8") as f:
-        f.write(html)
-
-    async with async_playwright() as p:
-        browser = await launch_browser_headless(p)
-        page = await browser.new_page()
-        file_url = "file:///" + os.path.abspath(html_path).replace("\\", "/")
-        await page.goto(file_url, wait_until="networkidle", timeout=60000)
-        await page.evaluate("() => document.fonts.ready")
-        await page.evaluate(PDF_MIXED_SCRIPT_SPACING_JS)
-        await page.pdf(
-            path=pdf_path,
-            format="A4",
-            print_background=True,
-            display_header_footer=False,
-            prefer_css_page_size=True,
-            tagged=True,
-            outline=True,
-        )
-        await browser.close()
-
-    if os.path.isfile(html_path):
-        os.remove(html_path)
+    if batch_pdf:
+        await build_pdf_in_batches(html, chap_htmls, pdf_path, os.path.join(BASE, "output"))
+    else:
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write(html)
+        try:
+            async with async_playwright() as p:
+                browser = await launch_browser_headless(p)
+                try:
+                    await print_pdf_page(browser, html_path, pdf_path)
+                finally:
+                    await browser.close()
+        finally:
+            if os.path.isfile(html_path):
+                os.remove(html_path)
     print(f"📕 精排 PDF 生成完成: {pdf_path} ({os.path.getsize(pdf_path) / 1048576:.2f} MB)", flush=True)
     return pdf_path
 
 
-async def main(book_id_or_url):
+async def main(book_id_or_url, batch_pdf=False):
     book_id = extract_book_id(book_id_or_url)
     if not book_id:
         print("❌ 错误: 未提供有效的书籍 ID 或链接")
@@ -763,13 +877,14 @@ async def main(book_id_or_url):
             cover_available = m.get("cover_available", True)
 
     print(f"\n📦 开始导出 PDF: 《{title}》")
-    await build_pdf(book_id, root, title, author, intro, texts, cover_available)
+    await build_pdf(book_id, root, title, author, intro, texts, cover_available, batch_pdf=batch_pdf)
     print(f"\n🎉 PDF 已生成完毕，保存在: output/ 目录\n")
     return True
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("用法: python export_book.py <微信读书链接或ID>")
-        sys.exit(1)
-    asyncio.run(main(sys.argv[1]))
+    parser = argparse.ArgumentParser(description="导出本地书籍为 PDF")
+    parser.add_argument("book", help="微信读书链接或 ID")
+    parser.add_argument("--batch-pdf", action="store_true", help="分批生成 PDF 后合并，适用于大书；默认整本一次导出")
+    args = parser.parse_args()
+    asyncio.run(main(args.book, batch_pdf=args.batch_pdf))

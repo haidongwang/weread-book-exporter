@@ -1,5 +1,6 @@
 cache/
 output/
+output_articles/
 .venv/
 venv/
 __pycache__/

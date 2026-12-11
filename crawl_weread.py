@@ -47,6 +47,23 @@ def next_long_pause_at(step):
     return step + random.randint(*LONG_PAUSE_EVERY)
 
 
+def stop_requested():
+    """Optional cooperative stop used by the desktop front end."""
+    path = os.environ.get("WEREAD_STOP_FILE")
+    return bool(path and os.path.isfile(path))
+
+
+async def capture_delay(seconds):
+    """Keep normal crawl pacing, but allow the GUI to end a long pause."""
+    deadline = time.monotonic() + seconds
+    while not stop_requested():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(remaining, 0.25))
+
+
+
 def get_crawl_state(book_dir):
     sf = os.path.join(book_dir, "_state.json")
     if os.path.exists(sf):
@@ -1727,6 +1744,9 @@ async def main(book_id_or_url, force=False, metadata_only=False):
         print(f"\n🚀 开始遍历抓取页面 (从第 {start_step} 页开始)...", flush=True)
 
         for step in range(start_step, start_step + 5000):
+            if stop_requested():
+                stop_reason = "用户请求停止，已保存当前进度"
+                break
             try:
                 await ensure_reader_identity(page, book_id, expected_reader)
             except ReaderIdentityError as exc:
@@ -1736,12 +1756,16 @@ async def main(book_id_or_url, force=False, metadata_only=False):
             if step > start_step:
                 await turn_reader_page(page)
                 delay = random.uniform(*PAGE_DELAY_RANGE)
-                await asyncio.sleep(delay)
+                await capture_delay(delay)
                 if step >= long_pause_at:
                     pause = random.uniform(*LONG_PAUSE_RANGE)
                     print(f"  ⏸ 已抓取 {step} 页，触发温和长停顿 {pause:.0f} 秒...", flush=True)
-                    await asyncio.sleep(pause)
+                    await capture_delay(pause)
                     long_pause_at = next_long_pause_at(step)
+
+            if stop_requested():
+                stop_reason = "用户请求停止，已保存当前进度"
+                break
 
             ok = await wait_stable_chars(page, timeout=2.2 if step > start_step else 5.0)
             try:

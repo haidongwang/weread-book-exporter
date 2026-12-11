@@ -45,6 +45,9 @@ async def run(raw_input, force=False, batch_pdf=False):
     # 第一步：完整抓取全书（支持真·断点续传与自愈复用）
     print("【步骤 1/2】抓取全书章节、插图与原版封面...")
     crawl_ok = await crawl_weread.main(book_id, force=force)
+    if crawl_weread.stop_requested():
+        print("\n⏹ 任务已停止，已保存内容保留；再次运行相同书籍可续抓。")
+        sys.exit(130)
     if not crawl_ok:
         print("\n❌ 抓取未完成，导出终止。请检查网络或重新扫码。")
         sys.exit(1)

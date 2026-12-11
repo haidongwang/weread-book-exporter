@@ -1,0 +1,127 @@
+"""Subprocess controller shared by the desktop UI and its tests (no Tk dependency)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import queue
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+from urllib.parse import urlsplit
+
+
+def parse_book_input(value: str) -> str:
+    value = value.strip()
+    if value.startswith(('https://', 'http://')):
+        url = urlsplit(value)
+        if url.hostname != 'weread.qq.com':
+            raise ValueError('请输入微信读书的书籍链接。')
+        match = re.fullmatch(r'/(?:web/)?(?:reader|bookDetail)/([A-Za-z0-9_-]{6,128})/?', url.path)
+        if not match:
+            raise ValueError('链接中未找到书籍 ID，请使用阅读页或书籍详情页链接。')
+        return match[1]
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{5,127}', value):
+        raise ValueError('请输入有效的书籍 ID 或完整微信读书链接。')
+    return value
+
+
+def project_python(root: Path) -> Path:
+    candidate = root / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    return candidate if candidate.is_file() else Path(sys.executable)
+
+
+class TaskRunner:
+    """One process at a time. All UI events are consumed on the Tk main thread."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.events = queue.Queue()
+        self.process = None
+        self.stop_requested = False
+        self._temp = None
+        self._lock = threading.Lock()
+
+    @property
+    def running(self):
+        with self._lock:
+            return self.process is not None
+
+    def start(self, book_id: str):
+        book_id = parse_book_input(book_id)
+        with self._lock:
+            if self.process is not None:
+                raise RuntimeError('已有任务正在运行。')
+            self._temp = tempfile.TemporaryDirectory(prefix='weread-gui-')
+            self.stop_file = Path(self._temp.name) / 'stop'
+            env = os.environ.copy()
+            env.update(PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8', WEREAD_STOP_FILE=str(self.stop_file))
+            command = [str(project_python(self.root)), '-u', str(self.root / 'main.py'), book_id]
+            options = dict(cwd=str(self.root), env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True, encoding='utf-8', errors='replace', bufsize=1)
+            if os.name == 'nt':
+                options['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+            else:
+                options['start_new_session'] = True
+            try:
+                self.process = subprocess.Popen(command, **options)
+            except Exception:
+                self._temp.cleanup()
+                self._temp = None
+                raise
+            self.stop_requested = False
+            process = self.process
+        threading.Thread(target=self._read, args=(process,), daemon=True).start()
+
+    def _read(self, process):
+        try:
+            for line in process.stdout:
+                self.events.put(('log', line))
+            code = process.wait()
+        finally:
+            process.stdout.close()
+        with self._lock:
+            stopped = self.stop_requested
+            self.process = None
+            if self._temp:
+                self._temp.cleanup()
+                self._temp = None
+            # Queue completion before a subsequent task can be started.
+            self.events.put(('done', (code, stopped)))
+
+    def stop(self):
+        with self._lock:
+            process = self.process
+            if process is None or self.stop_requested:
+                return
+            self.stop_requested = True
+            self.stop_file.touch()
+        self.events.put(('log', '\n正在请求停止：等待当前操作结束并保存章节。\n'))
+        threading.Thread(target=self._stop_fallback, args=(process,), daemon=True).start()
+
+    @staticmethod
+    def _signal(process, sig):
+        if process.poll() is not None:
+            return
+        try:
+            if os.name != 'nt':
+                os.killpg(process.pid, sig)
+            elif sig == signal.SIGINT:
+                process.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                process.terminate()
+        except (ProcessLookupError, OSError):
+            pass
+
+    def _stop_fallback(self, process):
+        # The crawler checks its stop file during long page delays. Give a
+        # browser action time to finish before escalating only this child group.
+        for timeout, sig in [(20, signal.SIGINT), (6, signal.SIGTERM), (4, signal.SIGKILL if os.name != 'nt' else signal.SIGTERM)]:
+            try:
+                process.wait(timeout=timeout)
+                return
+            except subprocess.TimeoutExpired:
+                self._signal(process, sig)

@@ -1,0 +1,6 @@
+#!/bin/zsh
+set -eu
+APP_ROOT="$(cd -- "$(dirname -- "$0")/../../.." && pwd)"
+cd -- "$APP_ROOT"
+mkdir -p cache
+exec "$APP_ROOT/.venv/bin/python" "$APP_ROOT/gui.py" >> "$APP_ROOT/cache/gui-launch.log" 2>&1

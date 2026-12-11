@@ -56,6 +56,26 @@ pip install -r requirements.txt -i https://mirrors.cloud.tencent.com/pypi/simple
 
 > ⚡ **免下载 200MB 浏览器**：代码内置了智能浏览器检测，会自动直接调用电脑自带的 **Microsoft Edge** 或 **Google Chrome**；如果系统未安装上述浏览器，可执行 `playwright install chromium` 补充下载。
 
+### 桌面图形界面
+
+macOS 可在项目文件夹内双击 **微信读书导出工具.app**。输入书籍 ID 或微信读书阅读链接，点击“开始抓取并导出”。应用会使用项目 `.venv` 中的 Python，在弹出的浏览器中完成登录和抓取，并将 PDF 保存到 `output/`。
+
+支持实时日志、运行时禁止重复启动、请求停止、失败后使用同一 ID 续抓，以及打开输出目录。停止会先请求保存当前章节；若浏览器操作长时间没有响应，会结束本工具启动的任务，已保存内容保留。清空日志显示不会删除书籍文件。
+
+此入口依赖项目文件及虚拟环境，请不要单独移动 `.app`；可将它拖到 Dock 创建快捷入口。启动异常时查看 `cache/gui-launch.log`。也可直接运行：
+
+```bash
+.venv/bin/python gui.py
+```
+
+图形界面需要 Tkinter。若 Homebrew Python 3.14 提示缺少 `_tkinter`，安装对应组件：
+
+```bash
+brew install python-tk@3.14
+```
+
+其他 Python 版本需安装匹配版本的 Tk 支持。GUI 不会关闭或绕过 macOS 安全保护，也不保证消除系统安全提示。
+
 ### 2. 一键抓取并导出 PDF（核心推荐）
 
 直接复制微信读书网页版的完整链接（支持任意已购/会员书籍）：

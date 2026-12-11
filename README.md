@@ -153,3 +153,27 @@ python main.py <链接或ID> --batch-pdf
 按章节边界分组，每批约最多 10 个页面级章节或 100 张图片；标题与后文连续排版时保持同组。
 单个章节不会被强行拆开，可能超过这些软限制。封面与目录只出现一次，最终合并为一本 PDF，保留书签并修复跨批目录链接。
 沿用现有字号、行距、页边距及不显示页码的设置。临时批次自动清理；仅在全部生成并合并成功后替换最终文件。
+
+### 在线开源电子书转 PDF
+
+使用 `online_book_to_pdf.py` 抓取公开可访问的 HTML 电子书，复用本项目 PDF 导出器的字体、字号、行距、页边距、中英文视觉间距及加粗设置。保留段落、引用、列表、表格、图片和链接，不加载网站样式到 PDF。
+
+```bash
+# 先抓取第一章测试
+python3 online_book_to_pdf.py https://lixiaolai.com/books/regular-investing-in-box --max-chapters 1 --author 李笑来
+# 抓取目录中的全部章节
+python3 online_book_to_pdf.py https://lixiaolai.com/books/regular-investing-in-box --author 李笑来
+# 适配其他站点：指定目录链接和正文选择器
+python3 online_book_to_pdf.py URL --chapter-link-selector '.toc a' --content-selector '.book-content'
+```
+
+默认从同源、书籍 URL 下的子页面发现目录；未发现章节链接时，按单页正文处理。默认优先选择 `.prose`，再尝试 `.markdown-body`、`article .content`、`article`。网站结构不同需通过参数调整；暂不支持 Canvas 正文、登录付费内容和自动遍历未知分页结构。
+支持 `--start-chapter`、`--max-chapters`、`--language auto|zh|en|all`、`--title`、`--author`、`--output`、`--work-dir`、`--delay`。默认章节间隔 1 秒，下载失败会明确报错，不静默跳过章节或图片。
+抓取内容和来源记录保存在 `output/online_<地址哈希>/`，PDF 默认保存到 `output/pdf/`。每次运行抓取所选范围，不自动续抓。仅输出 PDF 成品；本地 Markdown 和 JSON 是检查用的中间文件。
+
+抓取完整性与排版保护：
+- 等待页面网络空闲后继续观察正文，正文连续稳定 1.5 秒才落盘；持续变化或加载超时会报错，不带着不确定内容导出。特殊站点仍需核对较晚触发的异步内容。
+- 清理导航、按钮等内容后，对比原始正文与内容块的全部文本；提取漏字或重复会阻止导出。目录 URL 与已抓取章节顺序也会核对。
+- 嵌套列表保留行内文字、数字、强调和链接，代码、表格及子列表单独处理；支持有序列表起始编号、自定义编号与倒序编号。
+- 代码块保留空行、缩进及星号；语言标签与代码相邻，避免 Markdown 分段规则或加粗规则误改正文。表格列宽受限并保护星号注记。
+- 明确标记的独立中英文版本默认按书名语言选择，`--language all` 才收录全部；混合且无法判定的目录会要求明确选择。

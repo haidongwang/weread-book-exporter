@@ -12,3 +12,4 @@ Thumbs.db
 *.epub
 *.pdf
 _temp_*.html
+/tmp/

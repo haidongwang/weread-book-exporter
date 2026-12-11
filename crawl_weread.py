@@ -141,6 +141,13 @@ def missing_catalog_entries(catalog, titles):
             if i not in reached and title.strip() != "扉页"]
 
 
+def emit_catalog_progress(catalog, titles):
+    """Report matched TOC slots, never the number of generated small sections."""
+    if catalog:
+        done = len(catalog) - len(missing_catalog_entries(catalog, titles))
+        print('@weread-progress ' + json.dumps({'done': done, 'total': len(catalog)}), flush=True)
+
+
 def catalog_gap(catalog, index, text, style, previous_title=""):
     """A real heading for a later entry must not silently skip the next one."""
     if style != "title" or not 0 <= index < len(catalog):
@@ -1690,6 +1697,8 @@ async def main(book_id_or_url, force=False, metadata_only=False):
                 first_line = f.readline().strip()
             cached_titles.append(first_line.lstrip("# "))
         missing = missing_catalog_entries(cached_catalog, cached_titles)
+        if not missing:
+            emit_catalog_progress(cached_catalog, cached_titles)
         if missing:
             state["completed"] = False
             print("⚠️ 已完成缓存的目录校验发现缺章，不能直接导出：" +
@@ -1892,6 +1901,7 @@ async def main(book_id_or_url, force=False, metadata_only=False):
         catalog_index = nav_idx
         crawl_completed = False
         saved_titles = list(completed_titles)
+        emit_catalog_progress(catalog, saved_titles)
         detected_gap = None
         seen_page_sigs = set()
         previous_spread = None
@@ -2118,6 +2128,7 @@ async def main(book_id_or_url, force=False, metadata_only=False):
                             with open(os.path.join(raw_dir, "chap_%04d.json" % saved_idx), "w", encoding="utf-8") as f:
                                 json.dump({"title": cur_title, "images": im_list, "text_len": txt_len, "markdown": body}, f, ensure_ascii=False)
                             saved_titles.append(cur_title)
+                            emit_catalog_progress(catalog, saved_titles)
                             print(f"\n  💾 [章节实时落盘] [{saved_idx:02d}] 《{cur_title}》已保存至 chapters/{saved_idx:04d}.md ({txt_len} 字)", flush=True)
                             save_crawl_state(checkpoint_dir, {
                                 "book_id": book_id,
@@ -2192,6 +2203,7 @@ async def main(book_id_or_url, force=False, metadata_only=False):
                         print(f"⚠️ 连续 {stale} 次无新内容，尚未确认到达目录末项。", flush=True)
                     break
 
+        finished_titles = list(saved_titles)
         if cur_title and (buf or captured_heading):
             saved_idx += 1
             body, im_list = render_md(cur_title, buf, saved_idx)
@@ -2208,6 +2220,7 @@ async def main(book_id_or_url, force=False, metadata_only=False):
             crawl_completed = False
             stop_reason = "目录完整性校验未通过，缺少：" + "、".join(catalog[i] for i in missing[:5])
             print(f"⚠️ {stop_reason}", flush=True)
+        emit_catalog_progress(catalog, saved_titles if crawl_completed else finished_titles)
         gap_checkpoint = (make_gap_checkpoint(catalog, saved_titles, detected_gap)
                           if detected_gap is not None else {})
 

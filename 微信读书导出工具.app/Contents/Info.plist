@@ -6,6 +6,7 @@
 <key>CFBundleName</key><string>微信读书导出工具</string>
 <key>CFBundleDisplayName</key><string>微信读书导出工具</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleShortVersionString</key><string>1.0</string>
 <key>NSHighResolutionCapable</key><true/>

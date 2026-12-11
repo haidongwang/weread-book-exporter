@@ -45,7 +45,14 @@ class ExporterWindow:
         self.start_button.pack(side='left')
         self.stop_button = ttk.Button(actions, text='停止任务', command=self.stop, state='disabled')
         self.stop_button.pack(side='left', padx=10)
+        self.export_button = ttk.Button(actions, text='导出PDF', command=self.export_pdf, state='disabled')
+        self.export_button.pack(side='left')
+        self.book.trace_add('write', self.update_export_button)
         ttk.Button(actions, text='打开输出目录', command=self.open_output).pack(side='right')
+        self.chapter_progress = ttk.Progressbar(frame, mode='determinate', maximum=100)
+        self.chapter_progress.pack(fill='x', pady=(14, 4))
+        self.chapter_status = tk.StringVar(value='章节进度：等待抓取目录')
+        ttk.Label(frame, textvariable=self.chapter_status).pack(anchor='w')
         self.progress = ttk.Progressbar(frame, mode='indeterminate')
         self.progress.pack(fill='x', pady=(20, 8))
         ttk.Label(frame, textvariable=self.status).pack(anchor='w')
@@ -78,23 +85,33 @@ class ExporterWindow:
         self.log.delete('1.0', 'end')
         self.log.configure(state='disabled')
 
-    def start(self):
+    def update_export_button(self, *_):
+        enabled = bool(self.book.get().strip()) and self.started_at is None and not self.runner.running
+        self.export_button.configure(state='normal' if enabled else 'disabled')
+
+    def export_pdf(self):
+        self.start(export_only=True)
+
+    def start(self, *, export_only=False):
         if self.runner.running or self.start_button.instate(['disabled']):
             return
         try:
             book_id = parse_book_input(self.book.get())
-            self.runner.start(book_id)
+            self.runner.start(book_id, export_only=export_only)
         except (ValueError, RuntimeError, OSError) as exc:
             messagebox.showerror('无法开始', str(exc), parent=self.window)
             return
         self.started_at = time.monotonic()
-        self.phase = '抓取中'
+        self.chapter_progress.configure(value=0)
+        self.chapter_status.set('章节进度：仅导出本地 PDF，不进行抓取' if export_only else '章节进度：等待抓取目录')
+        self.phase = '正在导出 PDF' if export_only else '抓取中'
         self.entry.configure(state='disabled')
         self.start_button.configure(state='disabled')
         self.stop_button.configure(state='normal')
+        self.update_export_button()
         self.progress.start(15)
-        self.append(f'\n开始任务：{book_id}\n')
-        self.status.set('正在启动浏览器…')
+        self.append(f'\n开始{"导出 PDF" if export_only else "任务"}：{book_id}\n')
+        self.status.set('正在读取本地内容并生成 PDF…' if export_only else '正在启动浏览器…')
 
     def stop(self):
         self.runner.stop()
@@ -108,7 +125,11 @@ class ExporterWindow:
                 kind, value = self.runner.events.get_nowait()
             except queue.Empty:
                 break
-            if kind == 'log':
+            if kind == 'progress':
+                done, total = value
+                self.chapter_progress.configure(value=done / total * 100)
+                self.chapter_status.set(f'章节进度：{done} / {total}（{done / total:.0%}）')
+            elif kind == 'log':
                 self.append(value)
                 if '【步骤 2/2】' in value and not self.runner.stop_requested:
                     self.phase = '正在导出 PDF'
@@ -121,6 +142,7 @@ class ExporterWindow:
                 self.start_button.configure(state='normal')
                 self.stop_button.configure(state='disabled')
                 self.started_at = None
+                self.update_export_button()
                 self.phase = ('已停止 · 已保存内容保留，可用相同 ID 续抓' if stopped else
                               '完成 · PDF 已保存到输出目录' if code == 0 else
                               f'任务未完成（退出码 {code}）· 请查看上方日志，可用相同 ID 续抓')

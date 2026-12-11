@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import json
 from pathlib import Path
 import queue
 import re
@@ -49,7 +50,7 @@ class TaskRunner:
         with self._lock:
             return self.process is not None
 
-    def start(self, book_id: str):
+    def start(self, book_id: str, *, export_only=False):
         book_id = parse_book_input(book_id)
         with self._lock:
             if self.process is not None:
@@ -58,7 +59,8 @@ class TaskRunner:
             self.stop_file = Path(self._temp.name) / 'stop'
             env = os.environ.copy()
             env.update(PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8', WEREAD_STOP_FILE=str(self.stop_file))
-            command = [str(project_python(self.root)), '-u', str(self.root / 'main.py'), book_id]
+            script = 'export_book.py' if export_only else 'main.py'
+            command = [str(project_python(self.root)), '-u', str(self.root / script), book_id]
             options = dict(cwd=str(self.root), env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True, encoding='utf-8', errors='replace', bufsize=1)
@@ -79,6 +81,15 @@ class TaskRunner:
     def _read(self, process):
         try:
             for line in process.stdout:
+                if line.startswith('@weread-progress '):
+                    try:
+                        progress = json.loads(line[len('@weread-progress '):])
+                        done, total = progress['done'], progress['total']
+                        if type(done) is int and type(total) is int and 0 <= done <= total and total > 0:
+                            self.events.put(('progress', (done, total)))
+                            continue
+                    except (ValueError, KeyError, TypeError):
+                        pass
                 self.events.put(('log', line))
             code = process.wait()
         finally:

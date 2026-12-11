@@ -79,6 +79,25 @@ class RunnerTests(unittest.TestCase):
         self.runner.start('abcdef123')
         self.assertEqual(self.finish()[-1], ('done', (0, False)))
 
+    def test_export_only_runs_local_exporter_with_book_id(self):
+        (self.root / 'main.py').write_text("raise SystemExit('不应抓取')\n")
+        (self.root / 'export_book.py').write_text("import sys\nprint('导出：'+sys.argv[1],flush=True)\n")
+        self.runner.start('abcdef123_v2', export_only=True)
+        events = self.finish()
+        self.assertIn(('log', '导出：abcdef123_v2\n'), events)
+        self.assertEqual(events[-1], ('done', (0, False)))
+
+    def test_structured_progress_is_separate_from_logs(self):
+        (self.root / 'main.py').write_text(
+            "print('@weread-progress {\"done\": 2, \"total\": 5}')\n"
+            "print('@weread-progress {\"done\": 8, \"total\": 5}')\n"
+            "print('普通日志')\n")
+        self.runner.start('abcdef123')
+        events = self.finish()
+        self.assertIn(('progress', (2, 5)), events)
+        self.assertNotIn(('progress', (8, 5)), events)
+        self.assertIn(('log', '普通日志\n'), events)
+
 
 class StopTests(unittest.IsolatedAsyncioTestCase):
     async def test_stop_interrupts_long_pause_and_absent_flag_does_not_stop(self):

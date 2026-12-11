@@ -145,11 +145,22 @@ ARTICLE_LATIN_FONT_JS = r"""() => {
 }"""
 
 
-def print_document(article):
+def print_document(article, *, markdown_base=None):
     title = escape(article["title"])
     metadata = "　".join(escape(article[key]) for key in
                          ("account", "author", "published", "location") if article[key])
     byline = f'<div class="metadata">{metadata}</div>' if metadata else ""
+    header = f"<header><h1>{title}</h1>{byline}</header>"
+    markdown_head = ""
+    if markdown_base is not None:
+        header = ""
+        base = escape(markdown_base.as_uri().rstrip("/") + "/", quote=True)
+        markdown_head = (
+            '<meta http-equiv="Content-Security-Policy" '
+            'content="default-src \'none\'; img-src file: https: http: data:; '
+            'style-src \'unsafe-inline\'; font-src data:">'
+            f'<base href="{base}">'
+        )
     latin_faces = []
     for filename, style in (("Roman.woff2", "normal"), ("Italic.woff2", "italic")):
         encoded = b64encode((LATIN_FONT_DIR / filename).read_bytes()).decode("ascii")
@@ -160,6 +171,7 @@ def print_document(article):
     latin_css = "\n".join(latin_faces)
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <title>{title}</title>
+{markdown_head}
 <style>
 {latin_css}
 @page {{ size: A4; margin: 18mm; }}
@@ -185,7 +197,7 @@ pre {{ white-space: pre-wrap; }}
 table {{ border-collapse: collapse; max-width: 100%; }}
 th, td {{ border: 1px solid #aaa; padding: .25em .5em; }}
 </style>
-<header><h1>{title}</h1>{byline}</header><main>{article["body"]}</main></html>"""
+{header}<main>{article["body"]}</main></html>"""
 
 
 def is_article_frame(frame):
@@ -276,6 +288,40 @@ async def read_public_article(browser, url):
         await page.close()
 
 
+async def render_article_pdf(browser, article, target, *, markdown_base=None):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    page = await browser.new_page()
+    try:
+        with TemporaryDirectory(dir=target.parent) as temp:
+            document = print_document(article, markdown_base=markdown_base)
+            if markdown_base is None:
+                await page.set_content(document, wait_until="load", timeout=60000)
+            else:
+                source_html = Path(temp) / "document.html"
+                source_html.write_text(document, encoding="utf-8")
+                await page.goto(source_html.as_uri(), wait_until="load", timeout=60000)
+                await page.locator("main p:not(:has(img))").evaluate_all(r"""paragraphs => {
+                    for (const p of paragraphs) {
+                        if (!p.closest('figcaption, li, td, th') && /^[\s\u200b]*[“‘「『]/u.test(p.textContent)) {
+                            p.classList.add('quote-start');
+                        }
+                    }
+                }""")
+            missing = await page.locator("main img").evaluate_all(
+                "images => images.filter(img => !img.naturalWidth).length"
+            )
+            if missing:
+                raise RuntimeError(f"有 {missing} 张正文图片加载失败，未生成残缺的 PDF。")
+            draft = Path(temp) / "document.pdf"
+            await page.evaluate(PDF_MIXED_SCRIPT_SPACING_JS)
+            await page.evaluate(ARTICLE_LATIN_FONT_JS)
+            await page.evaluate("() => document.fonts.ready")
+            await page.pdf(path=draft, print_background=True, prefer_css_page_size=True)
+            draft.replace(target)
+    finally:
+        await page.close()
+
+
 async def export(url):
     async with async_playwright() as playwright:
         public_link = urlsplit(url).hostname == "mp.weixin.qq.com"
@@ -289,20 +335,7 @@ async def export(url):
             name = name.encode("utf-8")[:240].decode("utf-8", errors="ignore").strip(" .") or "公众号文章"
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
             target = OUTPUT_DIR / f"{name}.pdf"
-            print_page = await browser.new_page()
-            await print_page.set_content(print_document(article), wait_until="load", timeout=60000)
-            missing = await print_page.locator("main img").evaluate_all(
-                "(images) => images.filter(img => !img.naturalWidth).length"
-            )
-            if missing:
-                raise RuntimeError(f"有 {missing} 张正文图片加载失败，未生成残缺的 PDF。")
-            with TemporaryDirectory(dir=OUTPUT_DIR) as temp:
-                draft = Path(temp) / "article.pdf"
-                await print_page.evaluate(PDF_MIXED_SCRIPT_SPACING_JS)
-                await print_page.evaluate(ARTICLE_LATIN_FONT_JS)
-                await print_page.evaluate("() => document.fonts.ready")
-                await print_page.pdf(path=draft, print_background=True, prefer_css_page_size=True)
-                draft.replace(target)
+            await render_article_pdf(browser, article, target)
         finally:
             await browser.close()
     return target

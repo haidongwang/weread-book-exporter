@@ -63,7 +63,6 @@ async def capture_delay(seconds):
         await asyncio.sleep(min(remaining, 0.25))
 
 
-
 def get_crawl_state(book_dir):
     sf = os.path.join(book_dir, "_state.json")
     if os.path.exists(sf):
@@ -174,6 +173,14 @@ def make_gap_checkpoint(catalog, titles, index):
     # already contain later chapters; retain them on disk until replay succeeds.
     after = [start for entry, start in catalog_anchors(catalog, titles) if entry >= index]
     keep = min(after) if after else len(titles)
+    # An unfinished multi-line heading may already have been saved as several
+    # empty chapters. Replay those fragments rather than retaining them twice.
+    target = norm(catalog[index])
+    for start in range(keep):
+        suffix = norm("".join(titles[start:keep]))
+        if suffix and target.startswith(suffix):
+            keep = start
+            break
     return {"catalog_index": index, "catalog_title": catalog[index],
             "keep_count": keep, "last_saved_title": titles[keep - 1] if keep else ""}
 
@@ -185,6 +192,129 @@ def valid_gap_checkpoint(checkpoint, catalog, titles):
             and 0 <= index < len(catalog) and 0 <= keep <= len(titles)
             and checkpoint.get("catalog_title") == catalog[index]
             and checkpoint.get("last_saved_title") == (titles[keep - 1] if keep else ""))
+
+
+def safe_gap_resume(checkpoint, catalog, titles):
+    """A discarded staged attempt must not move the checkpoint past a hole."""
+    index = checkpoint["catalog_index"]
+    earlier = [i for i in missing_catalog_entries(catalog, titles) if i < index]
+    if earlier:
+        checkpoint = make_gap_checkpoint(catalog, titles, min(earlier))
+    else:
+        repaired = make_gap_checkpoint(catalog, titles, index)
+        if repaired["keep_count"] < checkpoint["keep_count"]:
+            checkpoint = repaired
+    return checkpoint["catalog_index"], checkpoint["keep_count"]
+
+
+def untitled_catalog_slot(title):
+    return title in {"文前", "题记", "献词", "献辞", "插图", "文前插图", "文后插图"}
+
+
+def boundary_fingerprint(is_image, item):
+    if is_image:
+        return ("img", item["src"])
+    text = item.get("text", "").strip()
+    return ("line", text) if len(norm(text)) >= 8 else None
+
+
+def insert_catalog_boundary(content, catalog, index, anchors):
+    """Use only the immediately next slot and a uniquely probed start."""
+    counts = collections.Counter(boundary_fingerprint(image, item)
+                                 for image, item in content)
+    result = []
+    for image, item in content:
+        target = index + 1
+        fingerprint = boundary_fingerprint(image, item)
+        if (target < len(catalog) and target in anchors
+                and fingerprint == anchors[target] and counts[fingerprint] == 1):
+            result.append((False, {"text": catalog[target], "cls": "title",
+                                   "catalog_boundary": target}))
+            index = target
+        result.append((image, item))
+        if not image:
+            index = advance_catalog(catalog, index, item.get("text", ""), item.get("cls", "js"))
+    return result
+
+
+async def close_reader_catalog(page):
+    first = page.locator(".readerCatalog_list_item").first
+    if await first.is_visible():
+        await page.keyboard.press("Escape")
+    if await first.is_visible():
+        await page.locator(".wr_mask_Show").last.click(position={"x": 5, "y": 5}, timeout=3000)
+    await first.wait_for(state="hidden", timeout=3000)
+
+
+async def catalog_row_titles(items):
+    return await items.evaluate_all("""rows => rows.map(row => {
+        const title = row.querySelector('.readerCatalog_list_item_title_text');
+        return title ? title.textContent.trim() : null;
+    })""")
+
+
+async def probe_untitled_catalog_starts(page, catalog, expected_book, expected_reader):
+    """Explicit TOC selection, confirmed by its 'currently reading' marker.
+
+    Never infer a chapter from image shape, an arbitrary URL change, or prose.
+    Unsupported/ambiguous TOC markup leaves the normal gap guard in force.
+    """
+    anchors = {}
+    for index, title in enumerate(catalog):
+        if not untitled_catalog_slot(title):
+            continue
+        try:
+            first = page.locator(".readerCatalog_list_item").first
+            if not await first.is_visible():
+                await page.click("button.readerControls_item.catalog", timeout=3000)
+            items = page.locator(".readerCatalog_list_item")
+            if await items.count() != len(catalog):
+                continue
+            await page.evaluate("() => window.__wr_drain()")
+            await items.nth(index).click(timeout=5000)
+            await wait_stable_chars(page, timeout=5.0)
+            await ensure_reader_identity(page, expected_book, expected_reader)
+            # Open the TOC after navigation to read the selected row afresh.
+            if not await first.is_visible():
+                await page.click("button.readerControls_item.catalog", timeout=3000)
+            # Image-only chapters omit the progress text but still carry the
+            # selected class. Read selection independently of their metadata.
+            selected = await items.evaluate_all("""rows => rows.flatMap((row, i) =>
+                row.classList.contains('readerCatalog_list_item_selected') ? [i] : [])""")
+            titles = await catalog_row_titles(items)
+            if selected != [index] or titles != catalog:
+                continue
+            await close_reader_catalog(page)
+            chars = await page.evaluate("() => window.__wr_drain()")
+            images = await filter_transparent_images(page, await page.evaluate(IMGS_JS), {})
+            lines = [line for side, rows in split_pages(chars) if side == 0
+                     for line in page_lines(rows)]
+            content = ordered_page_content(lines, [im for im in images if im["side"] == 0])
+            if not content:
+                continue
+            image, item = content[0]
+            if not image and item.get("cls") == "title":
+                continue
+            fingerprint = boundary_fingerprint(image, item)
+            if fingerprint:
+                anchors[index] = fingerprint
+        except ReaderIdentityError:
+            raise
+        except (PlaywrightTimeoutError, ValueError):
+            continue
+    counts = collections.Counter(anchors.values())
+    anchors = {i: anchor for i, anchor in anchors.items() if counts[anchor] == 1}
+    # Return to a distinct entry so the normal initial navigation repaints even
+    # when the final probe happened to be the requested resume entry.
+    first = page.locator(".readerCatalog_list_item").first
+    if not await first.is_visible():
+        await page.click("button.readerControls_item.catalog", timeout=3000)
+    if any(untitled_catalog_slot(title) for title in catalog):
+        await first.click(timeout=5000)
+        await wait_stable_chars(page, timeout=5.0)
+        if not await first.is_visible():
+            await page.click("button.readerControls_item.catalog", timeout=3000)
+    return anchors
 
 
 class ResumeCapture:
@@ -963,6 +1093,42 @@ def untitled_front_boundary(lines, images, centered_copyright):
     return min(preceding) if preceding else None
 
 
+def combine_catalog_heading_lines(lines, catalog, index):
+    """Join adjacent title rows only when the result equals this/next TOC title.
+
+    No fixed three-row limit, no body-text joins, and no fuzzy/substring match.
+    Preserve the first row's geometry for its position within the spread.
+    """
+    candidates = catalog[max(0, index):index + 2]
+    result = []
+    at = 0
+    while at < len(lines):
+        first = lines[at]
+        matched = None
+        if first.get("cls") == "title":
+            text = ""
+            for end in range(at, len(lines)):
+                line = lines[end]
+                if line.get("cls") != "title":
+                    break
+                text += line["text"]
+                possible = [title for title in candidates if norm(title).startswith(norm(text))]
+                if not possible:
+                    break
+                exact = [title for title in possible if norm(title) == norm(text)]
+                if exact:
+                    matched = (end + 1, exact[0])
+                    break
+        if matched:
+            end, title = matched
+            result.append(dict(first, text=title))
+            at = end
+        else:
+            result.append(first)
+            at += 1
+    return result
+
+
 def ordered_page_content(lines, images):
     items = [(line["viewport_y"], False, line) for line in lines]
     items.extend((image["top"], True, image) for image in images)
@@ -1641,12 +1807,11 @@ async def main(book_id_or_url, force=False, metadata_only=False):
         await asyncio.sleep(1.5)
         items = page.locator(".readerCatalog_list_item")
         n = await items.count()
-        catalog = []
-        for i in range(n):
-            txt = (await items.nth(i).inner_text()).strip().replace("\n", " ")
-            txt = re.sub(r"\s*当前读到.*$", "", txt).strip()
-            if txt:
-                catalog.append(txt)
+        catalog = await catalog_row_titles(items)
+        if not catalog or any(not title for title in catalog):
+            print("⚠️ 网页目录标题节点不完整，已停止，未覆盖本地目录。", flush=True)
+            await ctx.close()
+            return False
         with open(os.path.join(book_dir, "_catalog.json"), "w", encoding="utf-8") as f:
             json.dump(catalog, f, ensure_ascii=False, indent=2)
         print(f"📑 目录共 {n} 项: {catalog[:3]} ... {catalog[-2:] if n > 3 else ''}", flush=True)
@@ -1673,8 +1838,8 @@ async def main(book_id_or_url, force=False, metadata_only=False):
         if completed_titles and not force:
             gap_checkpoint = state.get("catalog_gap", {})
             if valid_gap_checkpoint(gap_checkpoint, catalog, completed_titles):
-                resume_cat_idx = gap_checkpoint["catalog_index"]
-                keep_count = gap_checkpoint["keep_count"]
+                resume_cat_idx, keep_count = safe_gap_resume(
+                    gap_checkpoint, catalog, completed_titles)
             else:
                 # Missing trailing entries are expected in an incomplete crawl;
                 # only rewind when a later saved chapter proves an internal hole.
@@ -1691,6 +1856,12 @@ async def main(book_id_or_url, force=False, metadata_only=False):
             print(f"   - 从目录第 {nav_idx + 1}/{n} 项《{catalog[nav_idx]}》章首重新抓取")
             print("   - 暂存重抓内容，跨过旧断点所在大章后再替换，防止漏字或重复")
 
+        catalog_anchors_by_start = await probe_untitled_catalog_starts(
+            page, catalog, book_id, expected_reader)
+        if catalog_anchors_by_start:
+            print("📐 已确认无标题目录起点：" + "、".join(
+                catalog[i] for i in catalog_anchors_by_start), flush=True)
+
         # 平稳导航至目标章节（首章或续跑断点）
         if n > 0:
             it = items.nth(nav_idx)
@@ -1699,11 +1870,7 @@ async def main(book_id_or_url, force=False, metadata_only=False):
             await page.evaluate("() => window.__wr_drain()")
             await it.click(timeout=5000)
             await asyncio.sleep(1.0)
-            try:
-                if await page.locator(".readerCatalog_list_item").first.is_visible():
-                    await page.click("button.readerControls_item.catalog", timeout=2000)
-            except Exception:
-                await page.keyboard.press("Escape")
+            await close_reader_catalog(page)
             await asyncio.sleep(1.0)
 
         # 等待首屏渲染稳定后再清空/重置缓冲区，确保首页 100% 捕获
@@ -1818,6 +1985,7 @@ async def main(book_id_or_url, force=False, metadata_only=False):
             ])
             normal_line_gap = None
             for side, lines in lines_by_side.items():
+                lines = combine_catalog_heading_lines(lines, catalog, catalog_index)
                 side_images = [im for im in images_at_positions.values() if im["side"] == side]
                 content = ordered_page_content(lines, side_images)
                 mark_image_captions(content, lines, spread_body_bounds)
@@ -1855,6 +2023,8 @@ async def main(book_id_or_url, force=False, metadata_only=False):
                         "text": next_title, "cls": "title",
                         "copyright_boundary": copyright_entries[0] + 1,
                     }))
+                content = insert_catalog_boundary(
+                    content, catalog, catalog_index, catalog_anchors_by_start)
                 for is_image, ln in content:
                     if is_image:
                         img_blk = {"type": "img", "src": ln["src"],
@@ -1874,6 +2044,10 @@ async def main(book_id_or_url, force=False, metadata_only=False):
                     got_any = True
                     txt = ln["text"].strip()
                     step_words += len(txt)
+
+                    if ln["cls"] == "title" and not buf and norm(txt) == norm(cur_title):
+                        captured_heading = True
+                        continue
 
                     heading_prefix = cur_title if captured_heading and not buf else ""
                     gap = catalog_gap(catalog, catalog_index, txt, ln["cls"], heading_prefix)

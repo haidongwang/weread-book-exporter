@@ -11,6 +11,7 @@ from tkinter import ttk, messagebox
 from tkinter.scrolledtext import ScrolledText
 
 from gui_runner import TaskRunner, parse_book_input, read_book_title
+from time_format import format_elapsed
 
 ROOT = Path(__file__).resolve().parent
 
@@ -21,6 +22,7 @@ class ExporterWindow:
         self.runner = TaskRunner(ROOT)
         self.closing = False
         self.started_at = None
+        self.export_only = False
         self.phase = '就绪'
         self.status = tk.StringVar(value='就绪 · 失败后可用同一书籍 ID 继续抓取')
         self.book = tk.StringVar()
@@ -150,6 +152,7 @@ class ExporterWindow:
             messagebox.showerror('无法开始', str(exc), parent=self.window)
             return
         self.started_at = time.monotonic()
+        self.export_only = export_only
         self.chapter_progress.configure(value=0)
         self.refresh_book_title()
         self.set_chapter_detail('章节进度：仅导出本地 PDF，不进行抓取' if export_only else '章节进度：等待抓取目录')
@@ -167,6 +170,16 @@ class ExporterWindow:
         self.stop_button.configure(state='disabled')
         self.phase = '正在停止，保留已保存进度'
         self.status.set(self.phase)
+
+    def notify_result(self, code, stopped):
+        if stopped or self.closing or self.export_only:
+            return
+        self.refresh_book_title()
+        book = self.book_title or self.book.get().strip()
+        if code == 0:
+            messagebox.showinfo('抓取并导出完成', f'{book}\n\n抓取及 PDF 导出已完成，文件已保存到输出目录。', parent=self.window)
+        else:
+            messagebox.showerror('任务失败', f'{book}\n\n任务未完成（退出码 {code}），请查看运行日志。已保存的抓取内容会保留。', parent=self.window)
 
     def poll(self):
         for _ in range(250):
@@ -199,11 +212,13 @@ class ExporterWindow:
                 if self.closing:
                     self.window.destroy()
                     return
+                self.notify_result(code, stopped)
         if time.monotonic() >= self.next_title_refresh:
             self.refresh_book_title()
         if self.started_at is not None:
             seconds = int(time.monotonic() - self.started_at)
-            self.status.set(f'{self.phase}  ·  {seconds // 60:02d}:{seconds % 60:02d}')
+            elapsed = format_elapsed(seconds) if seconds >= 3600 else f'{seconds // 60:02d}:{seconds % 60:02d}'
+            self.status.set(f'{self.phase}  ·  {elapsed}')
         self.window.after(100, self.poll)
 
     def open_output(self):

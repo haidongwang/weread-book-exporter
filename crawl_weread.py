@@ -24,6 +24,7 @@ import tempfile
 import time
 import urllib.request
 from urllib.parse import urlsplit
+from time_format import format_elapsed
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 
@@ -139,6 +140,14 @@ def missing_catalog_entries(catalog, titles):
     reached = {index for index, _ in catalog_anchors(catalog, titles)}
     return [i for i, title in enumerate(catalog)
             if i not in reached and title.strip() != "扉页"]
+
+
+def format_word_count(count):
+    ten_thousands, remainder = divmod(max(0, int(count)), 10000)
+    if ten_thousands:
+        suffix = str(remainder) if remainder else ''
+        return f'{ten_thousands}万{suffix}字'
+    return f'{remainder}字'
 
 
 def emit_catalog_progress(catalog, titles):
@@ -2191,10 +2200,10 @@ async def main(book_id_or_url, force=False, metadata_only=False):
 
             # 实时可见的进度输出
             elapsed_sec = int(time.time() - t_start)
-            elapsed_str = f"{elapsed_sec // 60}分{elapsed_sec % 60}秒"
+            elapsed_str = format_elapsed(elapsed_sec)
             if got_any:
                 stale = 0
-                print(f"  [进度 第 {step:03d} 页] 本页 +{step_words:3d} 字 | 累计 {total_words_accum:6d} 字 | 所在: 《{cur_title[:12]}》 | 已用时 {elapsed_str}", flush=True)
+                print(f"  [进度 第 {step:03d} 页] 本页 +{step_words:3d} 字 | 累计 {format_word_count(total_words_accum)} | 所在: 《{cur_title[:12]}》 | 已用时 {elapsed_str}", flush=True)
             else:
                 stale += 1
                 if stale >= 8:
@@ -2256,7 +2265,7 @@ async def main(book_id_or_url, force=False, metadata_only=False):
 
         print(f"\n" + "="*50)
         status = "抓取完成" if crawl_completed else "抓取未完成，已保留本地进度"
-        print(f"{status}，已保存 {saved_idx} 个章节，累计 {total_words_accum} 字")
+        print(f"{status}，已保存 {saved_idx} 个章节，累计 {format_word_count(total_words_accum)}")
         print("="*50)
         await ctx.close()
 

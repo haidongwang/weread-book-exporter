@@ -10,7 +10,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 from tkinter.scrolledtext import ScrolledText
 
-from gui_runner import TaskRunner, parse_book_input
+from gui_runner import TaskRunner, parse_book_input, read_book_title
 
 ROOT = Path(__file__).resolve().parent
 
@@ -24,6 +24,10 @@ class ExporterWindow:
         self.phase = '就绪'
         self.status = tk.StringVar(value='就绪 · 失败后可用同一书籍 ID 继续抓取')
         self.book = tk.StringVar()
+        self.book_title = ''
+        self.selected_book = ''
+        self.chapter_detail = '章节进度：等待抓取目录'
+        self.next_title_refresh = 0
         window.title('微信读书 · 抓取与 PDF 导出')
         window.geometry('980x700')
         window.minsize(760, 520)
@@ -36,8 +40,13 @@ class ExporterWindow:
         ttk.Label(frame, text='微信读书导出工具', style='Heading.TLabel').pack(anchor='w')
         ttk.Label(frame, text='输入书籍 ID 或完整链接，抓取完成后自动生成 PDF。', style='Hint.TLabel').pack(anchor='w', pady=(8, 22))
         ttk.Label(frame, text='书籍 ID / 阅读链接').pack(anchor='w')
-        self.entry = ttk.Entry(frame, textvariable=self.book, font=('Helvetica', 13))
-        self.entry.pack(fill='x', pady=(8, 14), ipady=5)
+        input_row = ttk.Frame(frame)
+        input_row.pack(fill='x', pady=(8, 14))
+        self.entry = ttk.Entry(input_row, textvariable=self.book, font=('Helvetica', 13))
+        self.entry.pack(side='left', fill='x', expand=True, ipady=5)
+        self.copy_button = ttk.Button(input_row, text='拷贝', command=self.copy_book_id)
+        self.copy_button.pack(side='left', padx=(10, 0))
+        self.copy_feedback_timer = None
         self.entry.bind('<Return>', lambda event: self.start())
         actions = ttk.Frame(frame)
         actions.pack(fill='x')
@@ -48,6 +57,7 @@ class ExporterWindow:
         self.export_button = ttk.Button(actions, text='导出PDF', command=self.export_pdf, state='disabled')
         self.export_button.pack(side='left')
         self.book.trace_add('write', self.update_export_button)
+        self.book.trace_add('write', self.book_changed)
         ttk.Button(actions, text='打开输出目录', command=self.open_output).pack(side='right')
         self.chapter_progress = ttk.Progressbar(frame, mode='determinate', maximum=100)
         self.chapter_progress.pack(fill='x', pady=(14, 4))
@@ -85,9 +95,47 @@ class ExporterWindow:
         self.log.delete('1.0', 'end')
         self.log.configure(state='disabled')
 
+    def copy_book_id(self):
+        value = self.book.get()
+        if not value.strip():
+            return
+        try:
+            self.window.clipboard_clear()
+            self.window.clipboard_append(value)
+            if self.copy_feedback_timer is not None:
+                self.window.after_cancel(self.copy_feedback_timer)
+            self.copy_button.configure(text='已拷贝')
+            self.copy_feedback_timer = self.window.after(1500, self.reset_copy_feedback)
+        except tk.TclError as exc:
+            messagebox.showerror('无法拷贝', str(exc), parent=self.window)
+
+    def reset_copy_feedback(self):
+        self.copy_feedback_timer = None
+        self.copy_button.configure(text='拷贝')
+
     def update_export_button(self, *_):
         enabled = bool(self.book.get().strip()) and self.started_at is None and not self.runner.running
         self.export_button.configure(state='normal' if enabled else 'disabled')
+
+    def set_chapter_detail(self, detail):
+        self.chapter_detail = detail
+        self.chapter_status.set(f'{self.book_title} | {detail}' if self.book_title else detail)
+
+    def refresh_book_title(self):
+        self.book_title = read_book_title(ROOT, self.book.get())
+        self.set_chapter_detail(self.chapter_detail)
+        self.next_title_refresh = time.monotonic() + 1
+
+    def book_changed(self, *_):
+        try:
+            selected = parse_book_input(self.book.get())
+        except ValueError:
+            selected = ''
+        if selected != self.selected_book:
+            self.selected_book = selected
+            self.chapter_progress.configure(value=0)
+            self.chapter_detail = '章节进度：等待抓取目录'
+        self.refresh_book_title()
 
     def export_pdf(self):
         self.start(export_only=True)
@@ -103,7 +151,8 @@ class ExporterWindow:
             return
         self.started_at = time.monotonic()
         self.chapter_progress.configure(value=0)
-        self.chapter_status.set('章节进度：仅导出本地 PDF，不进行抓取' if export_only else '章节进度：等待抓取目录')
+        self.refresh_book_title()
+        self.set_chapter_detail('章节进度：仅导出本地 PDF，不进行抓取' if export_only else '章节进度：等待抓取目录')
         self.phase = '正在导出 PDF' if export_only else '抓取中'
         self.entry.configure(state='disabled')
         self.start_button.configure(state='disabled')
@@ -128,7 +177,7 @@ class ExporterWindow:
             if kind == 'progress':
                 done, total = value
                 self.chapter_progress.configure(value=done / total * 100)
-                self.chapter_status.set(f'章节进度：{done} / {total}（{done / total:.0%}）')
+                self.set_chapter_detail(f'章节进度：{done} / {total}（{done / total:.0%}）')
             elif kind == 'log':
                 self.append(value)
                 if '【步骤 2/2】' in value and not self.runner.stop_requested:
@@ -150,6 +199,8 @@ class ExporterWindow:
                 if self.closing:
                     self.window.destroy()
                     return
+        if time.monotonic() >= self.next_title_refresh:
+            self.refresh_book_title()
         if self.started_at is not None:
             seconds = int(time.monotonic() - self.started_at)
             self.status.set(f'{self.phase}  ·  {seconds // 60:02d}:{seconds % 60:02d}')

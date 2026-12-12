@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from gui_runner import TaskRunner, parse_book_input
+from gui_runner import TaskRunner, parse_book_input, read_book_title
 from crawl_weread import capture_delay, stop_requested
 
 
@@ -34,6 +34,20 @@ class RunnerTests(unittest.TestCase):
             self.runner.stop()
             self.finish()
         self.temp.cleanup()
+
+    def test_title_tracks_selected_book_and_retries_partial_metadata(self):
+        folder = self.root / 'output' / 'abcdef123_v2'
+        folder.mkdir(parents=True)
+        meta = folder / 'meta.json'
+        self.assertEqual(read_book_title(self.root, 'abcdef123'), '')
+        meta.write_text('{"title":')
+        self.assertEqual(read_book_title(self.root, 'abcdef123'), '')
+        meta.write_text('{"title":"测试书名"}')
+        self.assertEqual(read_book_title(self.root, 'https://weread.qq.com/web/reader/abcdef123'), '测试书名')
+        self.assertEqual(read_book_title(self.root, 'another123'), '')
+        self.assertEqual(read_book_title(self.root, ''), '')
+        meta.write_text('{"title":42}')
+        self.assertEqual(read_book_title(self.root, 'abcdef123'), '')
 
     def finish(self):
         events = []

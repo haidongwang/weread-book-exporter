@@ -34,6 +34,17 @@ def project_python(root: Path) -> Path:
     return candidate if candidate.is_file() else Path(sys.executable)
 
 
+def read_book_title(root: Path, value: str) -> str:
+    """Read only the current book's capture metadata; partial writes are retried."""
+    try:
+        book_id = parse_book_input(value)
+        data = json.loads((root / 'output' / f'{book_id}_v2' / 'meta.json').read_text(encoding='utf-8-sig'))
+        title = data.get('title') if isinstance(data, dict) else None
+        return ' '.join(title.split()) if isinstance(title, str) else ''
+    except (ValueError, OSError, UnicodeError):
+        return ''
+
+
 class TaskRunner:
     """One process at a time. All UI events are consumed on the Tk main thread."""
 

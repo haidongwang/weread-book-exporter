@@ -26,6 +26,10 @@ class NotificationTests(unittest.TestCase):
         ui.started_at = 1
         ui.next_title_refresh = float('inf')
         ui.export_only = export_only
+        ui.task_kind = 'export' if export_only else 'capture'
+        ui.pending_pdf = None
+        ui.compress_target = None
+        ui.compress_button = Mock()
         ui.closing = closing
         ui.poll()
         return ui

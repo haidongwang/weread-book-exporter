@@ -7,6 +7,7 @@ from pathlib import Path
 import queue
 import re
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,15 @@ def read_book_title(root: Path, value: str) -> str:
         return ''
 
 
+def find_pdfs():
+    candidates = [shutil.which('pdfs'), '/usr/local/bin/pdfs', '/opt/homebrew/bin/pdfs',
+                  '/Applications/PDF Squeezer.app/Contents/Helpers/pdfs']
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise RuntimeError('未找到 PDF Squeezer 命令行工具 pdfs，请先安装该工具。')
+
+
 class TaskRunner:
     """One process at a time. All UI events are consumed on the Tk main thread."""
 
@@ -80,7 +90,17 @@ class TaskRunner:
     def start_article(self, value: str):
         self._start('export_article.py', parse_article_input(value), capture=False)
 
+    def start_compression(self, pdf_path):
+        target = Path(pdf_path).resolve()
+        if target.suffix.lower() != '.pdf' or not target.is_file():
+            raise ValueError('刚导出的 PDF 文件不存在，请重新导出。')
+        self._launch([find_pdfs(), str(target), '--verbose', '--replace'], capture=False)
+
     def _start(self, script, value, *, capture):
+        command = [str(project_python(self.root)), '-u', str(self.root / script), value]
+        self._launch(command, capture=capture)
+
+    def _launch(self, command, *, capture):
         with self._lock:
             if self.process is not None:
                 raise RuntimeError('已有任务正在运行。')
@@ -88,7 +108,6 @@ class TaskRunner:
             self.stop_file = Path(self._temp.name) / 'stop'
             env = os.environ.copy()
             env.update(PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8', WEREAD_STOP_FILE=str(self.stop_file))
-            command = [str(project_python(self.root)), '-u', str(self.root / script), value]
             options = dict(cwd=str(self.root), env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True, encoding='utf-8', errors='replace', bufsize=1)
@@ -110,6 +129,14 @@ class TaskRunner:
     def _read(self, process):
         try:
             for line in process.stdout:
+                if line.startswith('@weread-pdf '):
+                    try:
+                        path = json.loads(line[len('@weread-pdf '):])['path']
+                        if isinstance(path, str) and Path(path).is_absolute() and Path(path).suffix.lower() == '.pdf':
+                            self.events.put(('pdf', path))
+                            continue
+                    except (ValueError, KeyError, TypeError):
+                        pass
                 if line.startswith('@weread-progress '):
                     try:
                         progress = json.loads(line[len('@weread-progress '):])
@@ -140,7 +167,7 @@ class TaskRunner:
             self.stop_requested = True
             self.stop_file.touch()
             grace = 20 if self._capture_task else 0
-        message = '等待当前操作结束并保存章节。' if grace else '正在停止公众号转换。'
+        message = '等待当前操作结束并保存章节。' if grace else '正在停止当前转换任务。'
         self.events.put(('log', f'\n正在请求停止：{message}\n'))
         threading.Thread(target=self._stop_fallback, args=(process, grace), daemon=True).start()
 

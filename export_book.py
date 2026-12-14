@@ -877,7 +877,8 @@ async def main(book_id_or_url, batch_pdf=False):
             cover_available = m.get("cover_available", True)
 
     print(f"\n📦 开始导出 PDF: 《{title}》")
-    await build_pdf(book_id, root, title, author, intro, texts, cover_available, batch_pdf=batch_pdf)
+    pdf_path = await build_pdf(book_id, root, title, author, intro, texts, cover_available, batch_pdf=batch_pdf)
+    print('@weread-pdf ' + json.dumps({'path': str(Path(pdf_path).resolve())}, ensure_ascii=False), flush=True)
     print(f"\n🎉 PDF 已生成完毕，保存在: output/ 目录\n")
     return True
 
@@ -887,4 +888,4 @@ if __name__ == "__main__":
     parser.add_argument("book", help="微信读书链接或 ID")
     parser.add_argument("--batch-pdf", action="store_true", help="分批生成 PDF 后合并，适用于大书；默认整本一次导出")
     args = parser.parse_args()
-    asyncio.run(main(args.book, batch_pdf=args.batch_pdf))
+    sys.exit(0 if asyncio.run(main(args.book, batch_pdf=args.batch_pdf)) else 1)

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import queue
 import tempfile
+import sys
 import time
 import unittest
 from unittest.mock import patch
@@ -140,6 +141,35 @@ class RunnerTests(unittest.TestCase):
         self.assertIn(('progress', (2, 5)), events)
         self.assertNotIn(('progress', (8, 5)), events)
         self.assertIn(('log', '普通日志\n'), events)
+
+    def test_actual_export_path_is_reported_before_task_completion(self):
+        target = self.root / '中文 PDF.pdf'
+        (self.root / 'export_book.py').write_text(
+            "import json,sys\nfrom pathlib import Path\n"
+            f"p=Path({str(target)!r})\np.write_bytes(b'%PDF-test')\n"
+            "print('@weread-pdf '+json.dumps({'path':str(p)}),flush=True)\n")
+        self.runner.start('abcdef123', export_only=True)
+        events = self.finish()
+        self.assertIn(('pdf', str(target)), events)
+        self.assertEqual(events[-1], ('done', (0, False)))
+
+    def test_compression_passes_exact_pdf_path_and_streams_verbose_output(self):
+        tool = self.root / 'fake pdfs'
+        tool.write_text(f'#!{sys.executable}\nimport json,sys\nprint(json.dumps(sys.argv[1:]),flush=True)\n')
+        tool.chmod(0o755)
+        target = self.root / '中文 有空格;$(echo test).pdf'
+        target.write_bytes(b'%PDF-test')
+        with patch('gui_runner.find_pdfs', return_value=str(tool)):
+            self.runner.start_compression(target)
+        events = self.finish()
+        import json
+        self.assertEqual(json.loads(events[0][1]), [str(target.resolve()), '--verbose', '--replace'])
+        self.assertEqual(events[-1], ('done', (0, False)))
+
+    def test_compression_rejects_a_missing_pdf(self):
+        with self.assertRaises(ValueError):
+            self.runner.start_compression(self.root / 'missing.pdf')
+        self.assertFalse(self.runner.running)
 
 
 class StopTests(unittest.IsolatedAsyncioTestCase):

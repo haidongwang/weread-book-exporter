@@ -3,6 +3,7 @@
 from pathlib import Path
 import os
 import queue
+import re
 import subprocess
 import sys
 import time
@@ -25,6 +26,12 @@ class ExporterWindow:
         self.closing = False
         self.started_at = None
         self.export_only = False
+        self.task_kind = 'capture'
+        self.pending_pdf = None
+        self.compress_target = None
+        self.compression_rate = None
+        self.compression_file = None
+        self.compression_before = None
         self.phase = '就绪'
         self.status = tk.StringVar(value='就绪 · 失败后可用同一书籍 ID 继续抓取')
         self.book = tk.StringVar()
@@ -62,6 +69,8 @@ class ExporterWindow:
         self.stop_button.pack(side='left', padx=10)
         self.export_button = ttk.Button(actions, text='导出PDF', command=self.export_pdf, state='disabled')
         self.export_button.pack(side='left')
+        self.compress_button = ttk.Button(actions, text='压缩PDF', command=self.compress_pdf, state='disabled')
+        self.compress_button.pack(side='left', padx=(10, 0))
         self.book.trace_add('write', self.update_export_button)
         self.book.trace_add('write', self.book_changed)
         ttk.Button(actions, text='打开输出目录', command=self.open_output).pack(side='right')
@@ -146,6 +155,7 @@ class ExporterWindow:
             selected = ''
         if selected != self.selected_book:
             self.selected_book = selected
+            self.invalidate_compression()
             self.chapter_progress.configure(value=0)
             self.chapter_detail = '章节进度：等待抓取目录'
         self.refresh_book_title()
@@ -153,12 +163,50 @@ class ExporterWindow:
     def export_pdf(self):
         self.start(export_only=True)
 
+    def invalidate_compression(self):
+        self.pending_pdf = None
+        self.compress_target = None
+        self.compression_rate = None
+        self.compression_file = None
+        self.compression_before = None
+        self.compress_button.configure(state='disabled')
+
+    def compress_pdf(self):
+        if (self.runner.running or self.started_at is not None
+                or self.compress_button.instate(['disabled']) or self.compress_target is None):
+            return
+        if self.article_panel.busy:
+            messagebox.showwarning('已有任务运行中', '请等待公众号转换完成，或先停止该任务。', parent=self.window)
+            return
+        target = self.compress_target
+        try:
+            original_size = target.stat().st_size
+            self.runner.start_compression(target)
+        except (ValueError, RuntimeError, OSError) as exc:
+            messagebox.showerror('无法开始压缩', str(exc), parent=self.window)
+            return
+        self.invalidate_compression()
+        self.compression_file = target
+        self.compression_before = original_size
+        self.task_kind = 'compress'
+        self.export_only = True
+        self.started_at = time.monotonic()
+        self.phase = '正在压缩 PDF'
+        self.entry.configure(state='disabled')
+        self.start_button.configure(state='disabled')
+        self.update_export_button()
+        self.stop_button.configure(state='normal')
+        self.progress.start(15)
+        self.status.set(self.phase)
+        self.append(f'\n开始压缩：{target}\n参数：--verbose --replace\n')
+
     def start(self, *, export_only=False):
         if self.runner.running or self.start_button.instate(['disabled']):
             return
         if self.article_panel.busy:
             messagebox.showwarning('已有任务运行中', '请等待公众号转换完成，或先停止该任务。', parent=self.window)
             return
+        self.invalidate_compression()
         try:
             book_id = parse_book_input(self.book.get())
             self.runner.start(book_id, export_only=export_only)
@@ -167,6 +215,7 @@ class ExporterWindow:
             return
         self.started_at = time.monotonic()
         self.export_only = export_only
+        self.task_kind = 'export' if export_only else 'capture'
         self.chapter_progress.configure(value=0)
         self.refresh_book_title()
         self.set_chapter_detail('章节进度：仅导出本地 PDF，不进行抓取' if export_only else '章节进度：等待抓取目录')
@@ -182,7 +231,7 @@ class ExporterWindow:
     def stop(self):
         self.runner.stop()
         self.stop_button.configure(state='disabled')
-        self.phase = '正在停止，保留已保存进度'
+        self.phase = '正在停止压缩任务' if self.task_kind == 'compress' else '正在停止，保留已保存进度'
         self.status.set(self.phase)
 
     def notify_result(self, code, stopped):
@@ -209,8 +258,17 @@ class ExporterWindow:
                 done, total = value
                 self.chapter_progress.configure(value=done / total * 100)
                 self.set_chapter_detail(f'章节进度：{done} / {total}（{done / total:.0%}）')
+            elif kind == 'pdf':
+                candidate = Path(value).resolve()
+                if (self.task_kind == 'export' and candidate.is_relative_to((ROOT / 'output').resolve())
+                        and candidate.suffix.lower() == '.pdf'):
+                    self.pending_pdf = candidate
             elif kind == 'log':
                 self.append(value)
+                if self.task_kind == 'compress':
+                    match = re.search(r'\bsucces{1,2}fully compressed file by\s+(\d+(?:\.\d+)?)\s+percent\b', value, re.I)
+                    if match and 0 <= float(match[1]) <= 100:
+                        self.compression_rate = float(match[1])
                 if '【步骤 2/2】' in value and not self.runner.stop_requested:
                     self.phase = '正在导出 PDF'
                 elif '[进度 第' in value and not self.runner.stop_requested:
@@ -225,9 +283,32 @@ class ExporterWindow:
                 self.stop_button.configure(state='disabled')
                 self.started_at = None
                 self.update_export_button()
-                self.phase = ('已停止 · 已保存内容保留，可用相同 ID 续抓' if stopped else
-                              '完成 · PDF 已保存到输出目录' if code == 0 else
-                              f'任务未完成（退出码 {code}）· 请查看上方日志，可用相同 ID 续抓')
+                if self.task_kind == 'export' and code == 0 and not stopped and self.pending_pdf and self.pending_pdf.is_file():
+                    self.compress_target = self.pending_pdf
+                    self.compress_button.configure(state='normal')
+                if self.task_kind == 'compress':
+                    self.phase = ('压缩已停止 · 请检查日志' if stopped else
+                                  '压缩完成 · PDF 已替换' if code == 0 else
+                                  f'压缩失败（退出码 {code}）· 请查看日志')
+                    if code == 0 and not stopped:
+                        rate = self.compression_rate
+                        size_change = ''
+                        if self.compression_file is not None and self.compression_before is not None:
+                            try:
+                                compressed_size = self.compression_file.stat().st_size
+                            except OSError:
+                                pass
+                            else:
+                                size_change = f' ({self.compression_before / 1048576:.2f}M --> {compressed_size / 1048576:.2f}M)'
+                                if rate is None and self.compression_before > 0:
+                                    rate = (1 - compressed_size / self.compression_before) * 100
+                        if rate is not None:
+                            self.phase += f' · 压缩率 {rate:.2f}%'
+                        self.phase += size_change
+                else:
+                    self.phase = ('已停止 · 已保存内容保留，可用相同 ID 续抓' if stopped else
+                                  '完成 · PDF 已保存到输出目录' if code == 0 else
+                                  f'任务未完成（退出码 {code}）· 请查看上方日志，可用相同 ID 续抓')
                 self.status.set(self.phase)
                 if self.closing:
                     self.window.destroy()

@@ -11,7 +11,9 @@ from tkinter import ttk, messagebox
 from tkinter.scrolledtext import ScrolledText
 
 from gui_runner import TaskRunner, parse_book_input, read_book_title
+from gui_article import ArticlePanel
 from time_format import format_elapsed
+from system_notifications import send_system_notification
 
 ROOT = Path(__file__).resolve().parent
 
@@ -30,15 +32,17 @@ class ExporterWindow:
         self.selected_book = ''
         self.chapter_detail = '章节进度：等待抓取目录'
         self.next_title_refresh = 0
-        window.title('微信读书 · 抓取与 PDF 导出')
+        window.title('微信读书 · 书籍与公众号 PDF 导出')
         window.geometry('980x700')
         window.minsize(760, 520)
         window.protocol('WM_DELETE_WINDOW', self.close)
         style = ttk.Style(window)
         style.configure('Heading.TLabel', font=('Helvetica', 22, 'bold'))
         style.configure('Hint.TLabel', foreground='#64748b')
-        frame = ttk.Frame(window, padding=24)
-        frame.pack(fill='both', expand=True)
+        self.tabs = ttk.Notebook(window)
+        self.tabs.pack(fill='both', expand=True)
+        frame = ttk.Frame(self.tabs, padding=24)
+        self.tabs.add(frame, text='微信读书导出')
         ttk.Label(frame, text='微信读书导出工具', style='Heading.TLabel').pack(anchor='w')
         ttk.Label(frame, text='输入书籍 ID 或完整链接，抓取完成后自动生成 PDF。', style='Hint.TLabel').pack(anchor='w', pady=(8, 22))
         ttk.Label(frame, text='书籍 ID / 阅读链接').pack(anchor='w')
@@ -77,6 +81,13 @@ class ExporterWindow:
         self.log.pack(fill='both', expand=True)
         self.log.configure(state='disabled')
         ttk.Label(frame, text='首次使用时在弹出的浏览器扫码登录；停止后保留已保存进度。', style='Hint.TLabel').pack(anchor='w', pady=(12, 0))
+        self.article_panel = ArticlePanel(
+            self.tabs, root=ROOT, window=window,
+            can_start=lambda: self.started_at is None and not self.runner.running and not self.closing,
+            open_output=lambda: self.open_output('output_articles'),
+            on_finished=self.article_finished,
+        )
+        self.tabs.add(self.article_panel, text='微信公众号转PDF')
         self.entry.focus_set()
         self.window.after(100, self.poll)
 
@@ -145,6 +156,9 @@ class ExporterWindow:
     def start(self, *, export_only=False):
         if self.runner.running or self.start_button.instate(['disabled']):
             return
+        if self.article_panel.busy:
+            messagebox.showwarning('已有任务运行中', '请等待公众号转换完成，或先停止该任务。', parent=self.window)
+            return
         try:
             book_id = parse_book_input(self.book.get())
             self.runner.start(book_id, export_only=export_only)
@@ -177,9 +191,13 @@ class ExporterWindow:
         self.refresh_book_title()
         book = self.book_title or self.book.get().strip()
         if code == 0:
-            messagebox.showinfo('抓取并导出完成', f'{book}\n\n抓取及 PDF 导出已完成，文件已保存到输出目录。', parent=self.window)
+            title = '抓取并导出完成'
+            message = f'{book}\nPDF 已保存到输出目录。'
         else:
-            messagebox.showerror('任务失败', f'{book}\n\n任务未完成（退出码 {code}），请查看运行日志。已保存的抓取内容会保留。', parent=self.window)
+            title = '任务失败'
+            message = f'{book}\n任务未完成（退出码 {code}），请查看运行日志。已保存内容保留。'
+        send_system_notification(title, message, on_error=lambda error:
+                                 self.runner.events.put(('notification_error', error)))
 
     def poll(self):
         for _ in range(250):
@@ -197,6 +215,8 @@ class ExporterWindow:
                     self.phase = '正在导出 PDF'
                 elif '[进度 第' in value and not self.runner.stop_requested:
                     self.phase = value.strip()
+            elif kind == 'notification_error':
+                self.append(f'\n系统通知未能发送：{value}\n')
             else:
                 code, stopped = value
                 self.progress.stop()
@@ -221,8 +241,8 @@ class ExporterWindow:
             self.status.set(f'{self.phase}  ·  {elapsed}')
         self.window.after(100, self.poll)
 
-    def open_output(self):
-        folder = ROOT / 'output'
+    def open_output(self, name='output'):
+        folder = ROOT / name
         folder.mkdir(exist_ok=True)
         try:
             if sys.platform == 'darwin':
@@ -234,11 +254,20 @@ class ExporterWindow:
         except OSError as exc:
             messagebox.showerror('无法打开目录', str(exc), parent=self.window)
 
+    def article_finished(self):
+        if self.closing:
+            self.window.destroy()
+            return True
+        return False
+
     def close(self):
-        if self.runner.running:
-            if messagebox.askyesno('停止并关闭？', '任务仍在运行。停止任务并关闭窗口？已保存进度会保留。', parent=self.window):
+        if self.runner.running or self.started_at is not None or self.article_panel.busy:
+            if messagebox.askyesno('停止并关闭？', '任务仍在运行。停止任务并关闭窗口？已保存内容会保留。', parent=self.window):
                 self.closing = True
-                self.stop()
+                if self.article_panel.busy:
+                    self.article_panel.stop()
+                else:
+                    self.stop()
         else:
             self.window.destroy()
 

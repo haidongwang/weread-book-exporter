@@ -34,6 +34,18 @@ def project_python(root: Path) -> Path:
     return candidate if candidate.is_file() else Path(sys.executable)
 
 
+def parse_article_input(value: str) -> str:
+    value = value.strip()
+    if re.fullmatch(r'[A-Za-z0-9_-]+', value):
+        return f'https://weread.qq.com/web/mp/reader/{value}'
+    url = urlsplit(value)
+    if url.scheme != 'https' or url.netloc not in {'weread.qq.com', 'mp.weixin.qq.com'}:
+        raise ValueError('请输入微信公众号或微信读书的 HTTPS 文章链接。')
+    if not url.path.strip('/'):
+        raise ValueError('请输入完整文章链接，而不是网站首页。')
+    return value
+
+
 def read_book_title(root: Path, value: str) -> str:
     """Read only the current book's capture metadata; partial writes are retried."""
     try:
@@ -63,6 +75,12 @@ class TaskRunner:
 
     def start(self, book_id: str, *, export_only=False):
         book_id = parse_book_input(book_id)
+        self._start('export_book.py' if export_only else 'main.py', book_id, capture=True)
+
+    def start_article(self, value: str):
+        self._start('export_article.py', parse_article_input(value), capture=False)
+
+    def _start(self, script, value, *, capture):
         with self._lock:
             if self.process is not None:
                 raise RuntimeError('已有任务正在运行。')
@@ -70,8 +88,7 @@ class TaskRunner:
             self.stop_file = Path(self._temp.name) / 'stop'
             env = os.environ.copy()
             env.update(PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8', WEREAD_STOP_FILE=str(self.stop_file))
-            script = 'export_book.py' if export_only else 'main.py'
-            command = [str(project_python(self.root)), '-u', str(self.root / script), book_id]
+            command = [str(project_python(self.root)), '-u', str(self.root / script), value]
             options = dict(cwd=str(self.root), env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True, encoding='utf-8', errors='replace', bufsize=1)
@@ -86,6 +103,7 @@ class TaskRunner:
                 self._temp = None
                 raise
             self.stop_requested = False
+            self._capture_task = capture
             process = self.process
         threading.Thread(target=self._read, args=(process,), daemon=True).start()
 
@@ -121,8 +139,10 @@ class TaskRunner:
                 return
             self.stop_requested = True
             self.stop_file.touch()
-        self.events.put(('log', '\n正在请求停止：等待当前操作结束并保存章节。\n'))
-        threading.Thread(target=self._stop_fallback, args=(process,), daemon=True).start()
+            grace = 20 if self._capture_task else 0
+        message = '等待当前操作结束并保存章节。' if grace else '正在停止公众号转换。'
+        self.events.put(('log', f'\n正在请求停止：{message}\n'))
+        threading.Thread(target=self._stop_fallback, args=(process, grace), daemon=True).start()
 
     @staticmethod
     def _signal(process, sig):
@@ -138,10 +158,10 @@ class TaskRunner:
         except (ProcessLookupError, OSError):
             pass
 
-    def _stop_fallback(self, process):
+    def _stop_fallback(self, process, grace=20):
         # The crawler checks its stop file during long page delays. Give a
         # browser action time to finish before escalating only this child group.
-        for timeout, sig in [(20, signal.SIGINT), (6, signal.SIGTERM), (4, signal.SIGKILL if os.name != 'nt' else signal.SIGTERM)]:
+        for timeout, sig in [(grace, signal.SIGINT), (6, signal.SIGTERM), (4, signal.SIGKILL if os.name != 'nt' else signal.SIGTERM)]:
             try:
                 process.wait(timeout=timeout)
                 return

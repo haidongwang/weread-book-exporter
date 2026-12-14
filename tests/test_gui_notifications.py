@@ -32,35 +32,43 @@ class NotificationTests(unittest.TestCase):
 
     @patch('gui.messagebox.showerror')
     @patch('gui.messagebox.showinfo')
-    def test_success_notifies_once_with_book_title(self, info, error):
+    @patch('gui.send_system_notification')
+    def test_success_notifies_once_without_popup(self, notify, info, error):
         ui = self.finish_task()
-        info.assert_called_once()
-        self.assertIn('测试书名', info.call_args.args[1])
+        notify.assert_called_once()
+        self.assertIn('测试书名', notify.call_args.args[1])
+        info.assert_not_called()
         error.assert_not_called()
         ui.poll()
-        info.assert_called_once()
+        notify.assert_called_once()
 
-    @patch('gui.messagebox.showerror')
-    @patch('gui.messagebox.showinfo')
-    def test_failure_notifies_and_keeps_log_guidance(self, info, error):
+    @patch('gui.send_system_notification')
+    def test_failure_notifies_and_keeps_log_guidance(self, notify):
         self.finish_task(code=1)
-        error.assert_called_once()
-        self.assertIn('运行日志', error.call_args.args[1])
-        info.assert_not_called()
+        notify.assert_called_once()
+        self.assertIn('运行日志', notify.call_args.args[1])
 
-    @patch('gui.messagebox.showerror')
-    @patch('gui.messagebox.showinfo')
-    def test_pdf_only_success_and_failure_are_silent(self, info, error):
+    @patch('gui.send_system_notification')
+    def test_pdf_only_success_and_failure_are_silent(self, notify):
         for code in (0, 1):
             self.finish_task(code=code, export_only=True)
-        info.assert_not_called()
-        error.assert_not_called()
+        notify.assert_not_called()
 
-    @patch('gui.messagebox.showerror')
-    @patch('gui.messagebox.showinfo')
-    def test_manual_stop_and_closing_are_silent(self, info, error):
+    @patch('gui.send_system_notification')
+    def test_manual_stop_and_closing_are_silent(self, notify):
         self.finish_task(code=130, stopped=True)
         ui = self.finish_task(code=130, stopped=True, closing=True)
         ui.window.destroy.assert_called_once()
+        notify.assert_not_called()
+
+    @patch('gui.messagebox.showerror')
+    @patch('gui.messagebox.showinfo')
+    @patch('gui.send_system_notification')
+    def test_delivery_error_only_updates_logs(self, notify, info, error):
+        ui = self.finish_task()
+        ui.append = Mock()
+        notify.call_args.kwargs['on_error']('通知不可用')
+        ui.poll()
+        self.assertIn('通知不可用', ui.append.call_args.args[0])
         info.assert_not_called()
         error.assert_not_called()

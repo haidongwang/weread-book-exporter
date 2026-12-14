@@ -323,6 +323,7 @@ async def render_article_pdf(browser, article, target, *, markdown_base=None):
 
 
 async def export(url):
+    print('正在打开文章页面…', flush=True)
     async with async_playwright() as playwright:
         public_link = urlsplit(url).hostname == "mp.weixin.qq.com"
         if not public_link:
@@ -335,6 +336,7 @@ async def export(url):
             name = name.encode("utf-8")[:240].decode("utf-8", errors="ignore").strip(" .") or "公众号文章"
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
             target = OUTPUT_DIR / f"{name}.pdf"
+            print(f'已读取文章：{article["title"]}，正在生成 PDF…', flush=True)
             await render_article_pdf(browser, article, target)
         finally:
             await browser.close()

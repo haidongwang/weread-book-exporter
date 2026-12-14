@@ -7,11 +7,21 @@ import time
 import unittest
 from unittest.mock import patch
 
-from gui_runner import TaskRunner, parse_book_input, read_book_title
+from gui_runner import TaskRunner, parse_book_input, read_book_title, parse_article_input
 from crawl_weread import capture_delay, stop_requested
 
 
 class InputTests(unittest.TestCase):
+    def test_article_links_keep_query_parameters_and_reject_other_hosts(self):
+        url = 'https://mp.weixin.qq.com/s?__biz=abc%3D%3D&mid=123&idx=1&sn=xyz'
+        self.assertEqual(parse_article_input(' '+url+' '), url)
+        self.assertEqual(parse_article_input('article123'), 'https://weread.qq.com/web/mp/reader/article123')
+        for value in ['', 'http://mp.weixin.qq.com/s/abc', 'https://example.com/s/abc',
+                      'https://mp.weixin.qq.com.evil.example/s/abc', 'https://mp.weixin.qq.com/',
+                      'https://user:password@mp.weixin.qq.com/s/abc']:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_article_input(value)
+
     def test_ids_and_reader_locations(self):
         self.assertEqual(parse_book_input(' 42b32b40813ab8fbcg01551c '), '42b32b40813ab8fbcg01551c')
         self.assertEqual(parse_book_input('https://weread.qq.com/web/reader/abcdef123?foo=bar'), 'abcdef123')
@@ -100,6 +110,25 @@ class RunnerTests(unittest.TestCase):
         events = self.finish()
         self.assertIn(('log', '导出：abcdef123_v2\n'), events)
         self.assertEqual(events[-1], ('done', (0, False)))
+
+    def test_article_task_uses_exporter_and_preserves_complete_url(self):
+        (self.root / 'main.py').write_text("raise SystemExit('不应抓取书籍')\n")
+        (self.root / 'export_article.py').write_text("import sys\nprint(sys.argv[1],flush=True)\n")
+        url = 'https://mp.weixin.qq.com/s?__biz=abc&mid=123&idx=1&sn=xyz'
+        self.runner.start_article(url)
+        events = self.finish()
+        self.assertIn(('log', url+'\n'), events)
+        self.assertEqual(events[-1], ('done', (0, False)))
+
+    def test_article_stop_ends_child_without_waiting_for_capture_checkpoint(self):
+        (self.root / 'export_article.py').write_text("import time\nprint('ready',flush=True)\ntime.sleep(120)\n")
+        self.runner.start_article('https://mp.weixin.qq.com/s/test')
+        self.assertEqual(self.runner.events.get(timeout=5), ('log', 'ready\n'))
+        with self.assertRaises(RuntimeError):
+            self.runner.start('another123')
+        self.runner.stop()
+        events = self.finish()
+        self.assertTrue(events[-1][1][1])
 
     def test_structured_progress_is_separate_from_logs(self):
         (self.root / 'main.py').write_text(

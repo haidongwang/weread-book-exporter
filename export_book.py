@@ -9,6 +9,7 @@ import base64
 import hashlib
 from html import escape
 import json
+import mimetypes
 import os
 import re
 import sys
@@ -18,6 +19,7 @@ from pathlib import Path
 from playwright.async_api import async_playwright
 
 from crawl_weread import norm, wrapped_line_separator
+from image_assets import require_complete_images
 
 if sys.platform == "win32":
     try:
@@ -295,10 +297,12 @@ def build_epub(book_id, root, title, author, texts):
 def img_to_data_uri(path):
     if not os.path.isfile(path):
         return ""
-    ext = "png" if path.lower().endswith(".png") else "jpeg"
+    mime = mimetypes.guess_type(path)[0] or 'image/jpeg'
+    if not mime.startswith('image/'):
+        mime = 'image/jpeg'
     with open(path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("ascii")
-    return f"data:image/{ext};base64,{b64}"
+    return f"data:{mime};base64,{b64}"
 
 
 def format_yw_html(inner):
@@ -669,6 +673,10 @@ async def print_pdf_page(browser, html_path, pdf_path):
         await page.goto(Path(html_path).resolve().as_uri(), wait_until="networkidle", timeout=60000)
         await page.evaluate("() => document.fonts.ready")
         await page.evaluate(PDF_MIXED_SCRIPT_SPACING_JS)
+        missing = await page.locator('img').evaluate_all(
+            'images => images.filter(img => !img.complete || !img.naturalWidth).map(img => img.alt || "未命名图片")')
+        if missing:
+            raise RuntimeError('图片渲染失败，未生成 PDF：' + '、'.join(missing[:5]))
         await page.pdf(path=str(pdf_path), format="A4", print_background=True,
                        display_header_footer=False, prefer_css_page_size=True,
                        tagged=True, outline=True)
@@ -709,6 +717,7 @@ async def build_pdf_in_batches(document, parts, output_path, output_dir):
 
 
 async def build_pdf(book_id, root, title, author, intro, texts, cover_available=True, batch_pdf=False):
+    require_complete_images(root, texts)
     img_dir = os.path.join(root, "images")
     cover_path = os.path.join(root, "cover.jpg")
     cover_uri = img_to_data_uri(cover_path) if cover_available else ""
@@ -877,7 +886,11 @@ async def main(book_id_or_url, batch_pdf=False):
             cover_available = m.get("cover_available", True)
 
     print(f"\n📦 开始导出 PDF: 《{title}》")
-    pdf_path = await build_pdf(book_id, root, title, author, intro, texts, cover_available, batch_pdf=batch_pdf)
+    try:
+        pdf_path = await build_pdf(book_id, root, title, author, intro, texts, cover_available, batch_pdf=batch_pdf)
+    except RuntimeError as exc:
+        print(f'❌ 导出终止：{exc}', flush=True)
+        return False
     print('@weread-pdf ' + json.dumps({'path': str(Path(pdf_path).resolve())}, ensure_ascii=False), flush=True)
     print(f"\n🎉 PDF 已生成完毕，保存在: output/ 目录\n")
     return True

@@ -50,6 +50,19 @@ class FrontMatterTests(unittest.TestCase):
         self.assertIs(semantic_front_matter_line(self.legal + [dedication], [], '献词'), dedication)
         self.assertIsNone(semantic_front_matter_line(self.legal + [line('保留所有权利')], [], '文前'))
 
+    def test_short_unsigned_lead_requires_explicit_article_byline(self):
+        lead = [line('一个两次患癌、处在生命末期的35岁女人“柱子哥”，与她不懈的'), line('战斗。')]
+        for byline in ['文|谢梦遥', '文｜谢梦遥', '撰文／谢梦遥', '摄影：尹夕远']:
+            with self.subTest(byline=byline):
+                self.assertIs(semantic_front_matter_line(self.legal + lead + [line(byline)], [], '文前'), lead[0])
+        self.assertIsNone(semantic_front_matter_line(self.legal + lead, [], '文前'))
+        self.assertIsNone(semantic_front_matter_line(self.legal + lead + [line('文|谢梦遥')], [], '第一章'))
+
+    def test_legal_image_notice_and_long_body_are_not_signed_leads(self):
+        self.assertIsNone(semantic_front_matter_line(self.legal + [line('图片版权归原作者所有'), line('图|某某')], [], '文前'))
+        self.assertIsNone(semantic_front_matter_line(self.legal + [line('长篇正文' * 50), line('文|谢梦遥')], [], '文前'))
+        self.assertIsNone(semantic_front_matter_line([line('一段导语'), line('文|谢梦遥')], [], '文前'))
+
 
 if __name__ == '__main__':
     unittest.main()

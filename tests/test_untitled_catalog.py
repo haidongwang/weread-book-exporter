@@ -1,6 +1,6 @@
 import unittest
 from crawl_weread import (insert_catalog_boundary, safe_gap_resume,
-                         make_gap_checkpoint, untitled_catalog_slot)
+                         make_gap_checkpoint, untitled_catalog_slot, verified_front_start)
 
 
 class UntitledCatalogTests(unittest.TestCase):
@@ -56,9 +56,17 @@ class UntitledCatalogTests(unittest.TestCase):
         self.assertFalse(untitled_catalog_slot('第一章 插图设计'))
         self.assertFalse(untitled_catalog_slot('身体健康'))
 
+    def test_first_missing_front_matter_replays_possibly_mixed_copyright(self):
+        catalog = ['扉页', '版权信息', '文前', '前言']
+        checkpoint = make_gap_checkpoint(catalog, ['版权信息'], 2)
+        self.assertEqual(safe_gap_resume(checkpoint, catalog, ['版权信息']), (1, 0))
+        ordinary = ['扉页', '版权信息', '第一章']
+        checkpoint = make_gap_checkpoint(ordinary, ['版权信息'], 2)
+        self.assertEqual(safe_gap_resume(checkpoint, ordinary, ['版权信息']), (2, 1))
+
 
 class CatalogProbeTests(unittest.IsolatedAsyncioTestCase):
-    async def probe(self, selected=True):
+    async def probe(self, selected=True, side=0):
         from unittest.mock import AsyncMock, MagicMock, patch
         from crawl_weread import probe_untitled_catalog_starts
         catalog = ['扉页', '总序', '插图']
@@ -75,7 +83,7 @@ class CatalogProbeTests(unittest.IsolatedAsyncioTestCase):
         items.all_inner_texts = AsyncMock(return_value=['扉页', '总序', '插图\n+书签']
                                         if selected else catalog)
         page.click = AsyncMock()
-        image = {'src': 'verified.jpg', 'side': 0, 'top': 175, 'left': 20}
+        image = {'src': 'verified.jpg', 'side': side, 'top': 175, 'left': 20}
         async def evaluate(script):
             return [image] if 'wr_readerImage' in script else []
         page.evaluate = evaluate
@@ -90,6 +98,29 @@ class CatalogProbeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unconfirmed_selection_does_not_supply_anchor(self):
         self.assertEqual(await self.probe(False), {})
+
+    async def test_right_page_image_is_also_probed(self):
+        self.assertEqual(await self.probe(side=1), {2: ('img', 'verified.jpg')})
+
+
+class VerifiedFrontStartTests(unittest.TestCase):
+    def test_unquoted_epigraph_after_copyright_matches_during_capture(self):
+        def row(text): return (False, {'text': text, 'cls': 'js'})
+        quote = row('断亲不是冷漠，而是拒绝被无谓羁绊拖累的勇气')
+        legal = [row('书名：断亲'), row('作者：胡小武'), row('版权所有·侵权必究')]
+        anchor = verified_front_start(legal + [quote])
+        self.assertEqual(anchor, ('line', quote[1]['text']))
+        catalog = ['扉页', '版权信息', '文前', '前言']
+        result = insert_catalog_boundary(legal + [quote], catalog, 1, {2: anchor})
+        self.assertEqual(result[:-2], legal)
+        self.assertEqual(result[-2][1]['text'], '文前')
+        self.assertEqual(result[-1], quote)
+
+    def test_legal_or_incomplete_copyright_cannot_supply_anchor(self):
+        def row(text): return (False, {'text': text, 'cls': 'js'})
+        legal = [row('书名：断亲'), row('作者：胡小武')]
+        self.assertIsNone(verified_front_start(legal + [row('一段尚未确认归属的文字')]))
+        self.assertIsNone(verified_front_start(legal + [row('版权所有·侵权必究'), row('特别说明：未经授权不得转载')]))
 
 
 class CatalogPanelTests(unittest.IsolatedAsyncioTestCase):

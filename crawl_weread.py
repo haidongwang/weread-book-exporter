@@ -95,25 +95,25 @@ def plan_resume(catalog, titles):
     """
     if not titles:
         return 0, 0
-    keys = [norm(label) for label in catalog]
-    if len(set(keys)) != len(keys):
-        raise ValueError("目录有同名条目，无法从旧章节标题安全定位")
-    anchors = []
-    previous = -1
-    i = 0
-    while i < len(titles):
-        for width in range(1, min(3, len(titles) - i) + 1):
-            key = norm("".join(titles[i:i + width]))
-            if key in keys and keys.index(key) > previous:
-                previous = keys.index(key)
-                anchors.append((previous, i))
-                i += width
-                break
-        else:
-            i += 1
+    keys = [norm(re.sub(r"\[\d+\]", "", label)) for label in catalog]
+    counts = collections.Counter(keys)
+    anchors = catalog_anchors(catalog, titles)
     if not anchors:
         raise ValueError("已保存章节无法与当前目录匹配，已保留进度，拒绝从头覆盖")
-    return anchors[-1]
+    target, keep = anchors[-1]
+    if counts[keys[target]] > 1:
+        # Repeated numbers are safe only inside a confirmed unique heading's
+        # scope. Do not let a greedy match pick the first same-named section
+        # when its enclosing article is absent or ambiguous.
+        unique = [entry for entry, _ in anchors if counts[keys[entry]] == 1]
+        if not unique:
+            raise ValueError("目录同名条目缺少可确认的上级章节，无法安全定位续抓位置")
+        start = unique[-1]
+        end = next((i for i in range(start + 1, len(keys)) if counts[keys[i]] == 1), len(keys))
+        candidates = [i for i in range(start + 1, end) if keys[i] == keys[target]]
+        if candidates != [target]:
+            raise ValueError("目录同名条目在当前章节上下文中仍有歧义，已保留进度，停止续抓")
+    return target, keep
 
 
 def catalog_anchors(catalog, titles):
@@ -220,7 +220,15 @@ def safe_gap_resume(checkpoint, catalog, titles):
         repaired = make_gap_checkpoint(catalog, titles, index)
         if repaired["keep_count"] < checkpoint["keep_count"]:
             checkpoint = repaired
-    return checkpoint["catalog_index"], checkpoint["keep_count"]
+    index, keep = checkpoint["catalog_index"], checkpoint["keep_count"]
+    if (keep == len(titles) == 1 and titles[0] == "版权信息"
+            and index > 0 and catalog[index - 1] == "版权信息"
+            and untitled_catalog_slot(catalog[index])):
+        # A first failed attempt can have appended the entire untitled front
+        # matter to copyright. Replay that single file rather than retaining
+        # its contaminated contents or creating a second copyright chapter.
+        return index - 1, 0
+    return index, keep
 
 
 def untitled_catalog_slot(title):
@@ -262,11 +270,70 @@ async def close_reader_catalog(page):
     await first.wait_for(state="hidden", timeout=3000)
 
 
+async def clear_reader_mask(page):
+    """Dismiss a leftover overlay through the UI, even with no visible TOC rows."""
+    masks = page.locator(".wr_mask_Show:visible")
+    if await masks.count():
+        await page.keyboard.press("Escape")
+        if await masks.count():
+            await masks.last.click(position={"x": 5, "y": 5}, timeout=3000)
+        await masks.wait_for(state="hidden", timeout=5000)
+
+
+async def open_reader_catalog(page, timeout=8000):
+    first = page.locator(".readerCatalog_list_item").first
+    if await first.is_visible():
+        return
+    await clear_reader_mask(page)
+    try:
+        await page.click("button.readerControls_item.catalog", timeout=timeout)
+    except PlaywrightTimeoutError:
+        # The overlay can appear between the visibility check and the click.
+        if await first.is_visible():
+            return
+        await clear_reader_mask(page)
+        await page.click("button.readerControls_item.catalog", timeout=timeout)
+    await first.wait_for(state="visible", timeout=timeout)
+
+
 async def catalog_row_titles(items):
     return await items.evaluate_all("""rows => rows.map(row => {
         const title = row.querySelector('.readerCatalog_list_item_title_text');
         return title ? title.textContent.trim() : null;
     })""")
+
+
+def verified_front_start(content):
+    """Find a start only after the TOC selection has independently been verified.
+
+    A spread may retain copyright on its left and show the selected epigraph
+    on its right. Skip that prefix only with metadata and its closing notice.
+    Plain text alone never establishes a front-matter boundary during capture.
+    """
+    metadata = 0
+    copyright_end = None
+    for index, (image, item) in enumerate(content):
+        if image:
+            continue
+        text = item.get('text', '').strip()
+        if re.match(r'^(?:书名|作者|出版时间|出品时间|出版社|ISBN)[：:]', text):
+            metadata += 1
+        if re.search(r'版权所有.{0,6}侵权必究', text) and metadata >= 2:
+            copyright_end = index
+            break
+    if metadata:
+        if copyright_end is None:
+            return None
+        content = content[copyright_end + 1:]
+    if not content:
+        return None
+    image, item = content[0]
+    if not image:
+        text = item.get('text', '').strip()
+        if (item.get('cls') == 'title' or re.match(
+                r'^(?:特别说明|版权说明|法律声明|声明|注[：:]|本书|未经|保留|所有)', text)):
+            return None
+    return boundary_fingerprint(image, item)
 
 
 async def probe_untitled_catalog_starts(page, catalog, expected_book, expected_reader):
@@ -282,7 +349,7 @@ async def probe_untitled_catalog_starts(page, catalog, expected_book, expected_r
         try:
             first = page.locator(".readerCatalog_list_item").first
             if not await first.is_visible():
-                await page.click("button.readerControls_item.catalog", timeout=3000)
+                await open_reader_catalog(page, timeout=3000)
             items = page.locator(".readerCatalog_list_item")
             if await items.count() != len(catalog):
                 continue
@@ -292,7 +359,7 @@ async def probe_untitled_catalog_starts(page, catalog, expected_book, expected_r
             await ensure_reader_identity(page, expected_book, expected_reader)
             # Open the TOC after navigation to read the selected row afresh.
             if not await first.is_visible():
-                await page.click("button.readerControls_item.catalog", timeout=3000)
+                await open_reader_catalog(page, timeout=3000)
             # Image-only chapters omit the progress text but still carry the
             # selected class. Read selection independently of their metadata.
             selected = await items.evaluate_all("""rows => rows.flatMap((row, i) =>
@@ -303,15 +370,14 @@ async def probe_untitled_catalog_starts(page, catalog, expected_book, expected_r
             await close_reader_catalog(page)
             chars = await page.evaluate("() => window.__wr_drain()")
             images = await filter_transparent_images(page, await page.evaluate(IMGS_JS), {})
-            lines = [line for side, rows in split_pages(chars) if side == 0
-                     for line in page_lines(rows)]
-            content = ordered_page_content(lines, [im for im in images if im["side"] == 0])
-            if not content:
-                continue
-            image, item = content[0]
-            if not image and item.get("cls") == "title":
-                continue
-            fingerprint = boundary_fingerprint(image, item)
+            content = []
+            pages = split_pages(chars)
+            for side in (0, 1):
+                lines = [line for page_side, rows in pages if page_side == side
+                         for line in page_lines(rows)]
+                content.extend(ordered_page_content(
+                    lines, [im for im in images if im['side'] == side]))
+            fingerprint = verified_front_start(content)
             if fingerprint:
                 anchors[index] = fingerprint
         except ReaderIdentityError:
@@ -324,12 +390,12 @@ async def probe_untitled_catalog_starts(page, catalog, expected_book, expected_r
     # when the final probe happened to be the requested resume entry.
     first = page.locator(".readerCatalog_list_item").first
     if not await first.is_visible():
-        await page.click("button.readerControls_item.catalog", timeout=3000)
+        await open_reader_catalog(page, timeout=3000)
     if any(untitled_catalog_slot(title) for title in catalog):
         await first.click(timeout=5000)
         await wait_stable_chars(page, timeout=5.0)
         if not await first.is_visible():
-            await page.click("button.readerControls_item.catalog", timeout=3000)
+            await open_reader_catalog(page, timeout=3000)
     return anchors
 
 
@@ -490,44 +556,26 @@ def rebuild_chapters_from_raw(book_id):
     return saved_idx
 
 
-def download_all_images(raw_dir, img_dir):
-    """统一检查并补全下载所有章节配图"""
-    os.makedirs(img_dir, exist_ok=True)
-    tasks = []
-    if os.path.isdir(raw_dir):
-        for jf in sorted(os.listdir(raw_dir)):
-            if jf.startswith("chap_") and jf.endswith(".json"):
-                try:
-                    with open(os.path.join(raw_dir, jf), encoding="utf-8") as f:
-                        for im in json.load(f).get("images", []):
-                            tasks.append((im["src"], im.get("name", "")))
-                except Exception:
-                    pass
-
-    tasks = dict.fromkeys(tasks)
-    ok_img = 0
-    for url, name in tasks:
-        if not name:
-            ext = "jpg"
-            m = re.search(r"\.(jpg|jpeg|png|gif|webp)", url.lower())
-            if m:
-                ext = m.group(1).replace("jpeg", "jpg")
-            name = f"img_{abs(hash(url)) % 1000000:06d}.{ext}"
-        fp = os.path.join(img_dir, name)
-        if os.path.exists(fp) and os.path.getsize(fp) > 500:
-            ok_img += 1
-            continue
-        try:
-            req = urllib.request.Request(url, headers={"Referer": "https://weread.qq.com/", "User-Agent": "Mozilla/5.0"})
-            raw = urllib.request.urlopen(req, timeout=20).read()
-            if len(raw) > 500:
-                with open(fp, "wb") as f:
-                    f.write(raw)
-                ok_img += 1
-        except Exception:
-            pass
-    if tasks:
-        print(f"🖼️ 章节配图就绪: {ok_img}/{len(tasks)}", flush=True)
+def download_all_images(raw_dir, img_dir, *, text_completed=None):
+    """Prepare referenced images without discarding completed text on failure."""
+    from image_assets import download_images
+    book_dir = os.path.dirname(os.path.abspath(raw_dir))
+    state = get_crawl_state(book_dir)
+    if text_completed is None:
+        text_completed = bool(state.get("completed") or state.get("text_completed"))
+    state.update(text_completed=bool(text_completed), images_completed=False, completed=False)
+    if text_completed:
+        state['stop_reason'] = '正文已完成，正在检查并补齐图片。'
+    save_crawl_state(book_dir, state)
+    report = download_images(book_dir, should_stop=stop_requested)
+    images_ok = report["failed_count"] == 0
+    state.update(text_completed=bool(text_completed), images_completed=images_ok,
+                 completed=bool(text_completed and images_ok),
+                 image_failure_count=report["failed_count"])
+    if text_completed:
+        state["stop_reason"] = "" if images_ok else f"正文已完成，但有 {report['failed_count']} 张图片未就绪；请用同一书籍 ID 重试补图。"
+    save_crawl_state(book_dir, state)
+    return images_ok
 
 
 def extract_book_id(raw_input):
@@ -1057,7 +1105,7 @@ def semantic_front_matter_line(lines, previous_blocks, next_title):
     """Fallback for Canvas text without measurable bounds, not ordinary prose.
 
     Require a named front-matter catalog slot, copyright metadata, its closing
-    declaration, and an unmistakable quotation/dedication start. Legal notes
+    declaration, and a quotation/dedication start or short signed lead. Legal notes
     after the declaration remain copyright content.
     """
     if not re.match(r"^(?:文前|题记|献词|献辞|献给|卷首语|引言)(?:$|[\s：:])", next_title):
@@ -1067,6 +1115,8 @@ def semantic_front_matter_line(lines, previous_blocks, next_title):
     metadata = sum(bool(re.match(r"^(?:书名|作者|出版时间|出品时间|出版社|ISBN)[：:]", text))
                    for text in preceding)
     ended = any(re.search(r"版权所有.{0,6}侵权必究", text) for text in preceding)
+    legal_note = re.compile(r"^(?:特别说明|版权说明|法律声明|声明|注[：:]|本书|未经|保留|所有|(?:图片|照片|图像)版权)")
+    signed_lead = re.compile(r"^(?:文|撰文|采写|记者|作者|图|摄影)\s*[|｜/／：:]\s*[^。！？!?]{2,30}$")
     for index, line in enumerate(lines):
         text = line.get("text", "").strip()
         if re.match(r"^(?:书名|作者|出版时间|出品时间|出版社|ISBN)[：:]", text):
@@ -1076,7 +1126,7 @@ def semantic_front_matter_line(lines, previous_blocks, next_title):
             continue
         if not ended or metadata < 2:
             continue
-        if re.match(r"^(?:特别说明|版权说明|法律声明|声明|注[：:]|本书|未经|保留|所有)", text):
+        if legal_note.match(text):
             # Legal notes may themselves contain quotations. Don't infer an end
             # from a quote later inside that paragraph.
             return None
@@ -1084,15 +1134,14 @@ def semantic_front_matter_line(lines, previous_blocks, next_title):
             return line
         if next_title.strip() in ("引言", "文前", "题记", "卷首语"):
             # Some books omit opening quotation marks and show only a short
-            # epigraph followed by an attribution, e.g. “——血液科医生”.
+            # epigraph/lead followed by an attribution or explicit byline.
             quote_lines = []
             for following in lines[index:index + 5]:
                 following_text = following.get("text", "").strip()
-                if re.match(r"^[—－-]{2}\s*[^。！？!?]{2,30}$", following_text):
+                if (re.match(r"^[—－-]{2}\s*[^。！？!?]{2,30}$", following_text)
+                        or signed_lead.fullmatch(following_text)):
                     if (quote_lines and sum(map(len, quote_lines)) <= 180
-                            and all(not re.match(
-                                r"^(?:特别说明|版权说明|法律声明|声明|注[：:]|本书|未经|保留|所有)",
-                                quote_line) for quote_line in quote_lines)):
+                            and all(not legal_note.match(quote_line) for quote_line in quote_lines)):
                         return line
                     break
                 if following.get("cls") == "title" or not following_text:
@@ -1563,10 +1612,10 @@ async def read_front_page_metadata(page, title):
     if not title:
         return {}
     try:
-        await page.click("button.readerControls_item.catalog", timeout=5000)
+        await open_reader_catalog(page, timeout=5000)
         entry = page.locator(".readerCatalog_list_item").filter(has_text=re.compile(r"^\s*扉页(?:\s*当前读到.*)?\s*$"))
         if await entry.count() != 1:
-            await page.click("button.readerControls_item.catalog", timeout=3000)
+            await close_reader_catalog(page)
             return {}
         await entry.click(timeout=5000)
         result = await page.wait_for_function("""title => {
@@ -1605,10 +1654,13 @@ async def read_front_page_metadata(page, title):
     except PlaywrightTimeoutError:
         return {}
     finally:
-        if await page.locator(".readerCatalog_list_item").first.is_visible():
-            await page.keyboard.press("Escape")
+        try:
             if await page.locator(".readerCatalog_list_item").first.is_visible():
-                await page.click("button.readerControls_item.catalog", timeout=3000)
+                await close_reader_catalog(page)
+            await clear_reader_mask(page)
+        except PlaywrightTimeoutError:
+            # The mandatory TOC read below retries and reports a clear failure.
+            print("⚠️ 扉页读取后网页遮罩尚未关闭，将在读取目录前重试。", flush=True)
 
 
 def advance_catalog(catalog, index, text, style, previous_title=""):
@@ -1697,7 +1749,7 @@ async def main(book_id_or_url, force=False, metadata_only=False):
         state = get_crawl_state(book_dir)
 
     cached_catalog_path = os.path.join(book_dir, "_catalog.json")
-    if state.get("completed") and os.path.exists(cached_catalog_path):
+    if (state.get("completed") or state.get("text_completed")) and os.path.exists(cached_catalog_path):
         with open(cached_catalog_path, encoding="utf-8") as f:
             cached_catalog = json.load(f)
         cached_titles = []
@@ -1710,16 +1762,16 @@ async def main(book_id_or_url, force=False, metadata_only=False):
             emit_catalog_progress(cached_catalog, cached_titles)
         if missing:
             state["completed"] = False
+            state["text_completed"] = False
             print("⚠️ 已完成缓存的目录校验发现缺章，不能直接导出：" +
                   "、".join(cached_catalog[i] for i in missing[:5]))
 
     # 2. 全书已完成抓取且未指定 --force 时，直接复用已有数据
-    if state.get("completed") and existing_mds and not force and not metadata_only:
-        print(f"📖 检测到书籍《{book_id}》此前已完整抓取（共 {len(existing_mds)} 章）。")
-        print("⏩ 自动跳过重复抓取，直接复用已有数据进入后续 PDF 导出流程。")
+    if (state.get("completed") or state.get("text_completed")) and existing_mds and not force and not metadata_only:
+        print(f"📖 检测到书籍《{book_id}》此前已完成正文抓取（共 {len(existing_mds)} 章）。")
+        print("⏩ 自动跳过重复正文抓取，先检查并补齐配图，再进入 PDF 导出流程。")
         print("💡 如需强制重新完整抓取，可在命令行传入 --force 参数。\n")
-        download_all_images(raw_dir, img_dir)
-        return True
+        return download_all_images(raw_dir, img_dir, text_completed=True)
 
     print(f"📖 目标书籍 ID: {book_id}")
 
@@ -1821,7 +1873,12 @@ async def main(book_id_or_url, force=False, metadata_only=False):
             return True
 
         # 读取完整目录列表
-        await page.click("button.readerControls_item.catalog", timeout=8000)
+        try:
+            await open_reader_catalog(page)
+        except PlaywrightTimeoutError:
+            print("⚠️ 目录未能打开：网页弹窗或遮罩未关闭，请查看阅读窗口后重试；本地进度未覆盖。", flush=True)
+            await ctx.close()
+            return False
         await asyncio.sleep(1.5)
         items = page.locator(".readerCatalog_list_item")
         n = await items.count()
@@ -2264,14 +2321,14 @@ async def main(book_id_or_url, force=False, metadata_only=False):
             md_dir, raw_dir = original_md_dir, original_raw_dir
 
         print(f"\n" + "="*50)
-        status = "抓取完成" if crawl_completed else "抓取未完成，已保留本地进度"
+        status = "正文抓取完成" if crawl_completed else "抓取未完成，已保留本地进度"
         print(f"{status}，已保存 {saved_idx} 个章节，累计 {format_word_count(total_words_accum)}")
         print("="*50)
         await ctx.close()
 
     # 统一补齐配图下载
-    download_all_images(raw_dir, img_dir)
-    return crawl_completed
+    images_ok = download_all_images(raw_dir, img_dir, text_completed=crawl_completed)
+    return crawl_completed and images_ok
 
 
 if __name__ == "__main__":

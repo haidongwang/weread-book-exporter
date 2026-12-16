@@ -24,6 +24,23 @@ class ResumePlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan_resume(['第一章 投资', '第二章 套利'], ['1', '套利'])
 
+    def test_repeated_numbered_sections_resume_inside_unique_article(self):
+        catalog = ['扉页', '版权信息', '第一篇', '01', '02', '第二篇', '01', '02', '第三篇', '01']
+        titles = ['版权信息', '第一篇', '作者甲 著', '01', '02', '第二篇', '作者乙 著', '01', '02']
+        self.assertEqual(plan_resume(catalog, titles), (7, 8))
+
+    def test_duplicates_elsewhere_do_not_block_unique_resume_heading(self):
+        self.assertEqual(plan_resume(['版权信息', '第一篇', '01', '第二篇', '01'],
+                                     ['版权信息', '第一篇']), (1, 1))
+
+    def test_repeated_title_inside_same_scope_is_still_ambiguous(self):
+        with self.assertRaisesRegex(ValueError, '歧义'):
+            plan_resume(['版权信息', '文章', '01', '01', '下一篇'], ['版权信息', '文章', '01'])
+
+    def test_missing_enclosing_article_does_not_guess_numbered_resume(self):
+        with self.assertRaises(ValueError):
+            plan_resume(['版权信息', '第一篇', '01', '第二篇', '01'], ['版权信息', '01'])
+
     def test_sequential_split_heading_advances_catalog(self):
         catalog = ['19 秦武王：举鼎', '20 新人物：故事']
         self.assertEqual(advance_catalog(catalog, 0, '新人物：故事', 'title', '20'), 1)

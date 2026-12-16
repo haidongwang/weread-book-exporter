@@ -49,7 +49,7 @@ async def run(raw_input, force=False, batch_pdf=False):
         print("\n⏹ 任务已停止，已保存内容保留；再次运行相同书籍可续抓。")
         sys.exit(130)
     if not crawl_ok:
-        print("\n❌ 抓取未完成，导出终止。请检查网络或重新扫码。")
+        print("\n❌ 正文抓取或配图准备未完成，导出终止。请查看上方具体错误，可用同一书籍 ID 重试。")
         sys.exit(1)
 
     # 第二步：导出 PDF

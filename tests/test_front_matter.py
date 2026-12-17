@@ -63,6 +63,20 @@ class FrontMatterTests(unittest.TestCase):
         self.assertIsNone(semantic_front_matter_line(self.legal + [line('长篇正文' * 50), line('文|谢梦遥')], [], '文前'))
         self.assertIsNone(semantic_front_matter_line([line('一段导语'), line('文|谢梦遥')], [], '文前'))
 
+    def test_unsigned_reading_invitation_only_for_expected_front_page(self):
+        lead = line('翻开这本书，找到那根撬动你生活的“经济学杠杆”。')
+        self.assertIs(semantic_front_matter_line(self.legal + [lead], [], '文前'), lead)
+        for title in ['前言', '第一章', '版权信息']:
+            self.assertIsNone(semantic_front_matter_line(self.legal + [lead], [], title))
+        self.assertIsNone(semantic_front_matter_line([lead], [], '文前'))
+        self.assertIsNone(semantic_front_matter_line(self.legal[:2] + [lead], [], '文前'))
+        self.assertIsNone(semantic_front_matter_line(
+            self.legal + [line('特别说明：翻开这本书，代表您同意相关声明。')], [], '文前'))
+        self.assertIsNone(semantic_front_matter_line(
+            self.legal + [line('这是一段没有署名的普通正文。')], [], '文前'))
+        self.assertIsNone(semantic_front_matter_line(
+            self.legal + [line('翻开这本书，' + '普通正文' * 30 + '。')], [], '文前'))
+
 
 if __name__ == '__main__':
     unittest.main()

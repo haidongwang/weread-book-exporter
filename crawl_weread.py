@@ -1132,6 +1132,12 @@ def semantic_front_matter_line(lines, previous_blocks, next_title):
             return None
         if text.startswith(("“", "「", "『", '"', "献给", "谨以", "谨将")):
             return line
+        # A short invitation to read the book can be an unsigned epigraph.
+        # Restrict this to the immediately expected 文前 slot after a complete
+        # copyright block; arbitrary unsigned prose is still not a boundary.
+        if (next_title.strip() == "文前" and 10 <= len(text) <= 100
+                and re.fullmatch(r"(?:翻开|打开|读完)这本书[，,:：].+[。！？!?]", text)):
+            return line
         if next_title.strip() in ("引言", "文前", "题记", "卷首语"):
             # Some books omit opening quotation marks and show only a short
             # epigraph/lead followed by an attribution or explicit byline.

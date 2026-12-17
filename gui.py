@@ -15,6 +15,7 @@ from gui_runner import TaskRunner, parse_book_input, read_book_title
 from gui_article import ArticlePanel
 from time_format import format_elapsed
 from system_notifications import send_system_notification
+from dock_status import set_dock_running
 
 ROOT = Path(__file__).resolve().parent
 
@@ -198,7 +199,7 @@ class ExporterWindow:
         self.stop_button.configure(state='normal')
         self.progress.start(15)
         self.status.set(self.phase)
-        self.append(f'\n开始压缩：{target}\n参数：--verbose --replace\n')
+        self.append(f'\n开始压缩：{target}\n方案：最大压缩（resources/pdf-squeezer-maximum.pdfscp）\n参数：--profile + --verbose --replace\n')
 
     def start(self, *, export_only=False):
         if self.runner.running or self.start_button.instate(['disabled']):
@@ -216,6 +217,7 @@ class ExporterWindow:
         self.started_at = time.monotonic()
         self.export_only = export_only
         self.task_kind = 'export' if export_only else 'capture'
+        set_dock_running(not export_only)
         self.chapter_progress.configure(value=0)
         self.refresh_book_title()
         self.set_chapter_detail('章节进度：仅导出本地 PDF，不进行抓取' if export_only else '章节进度：等待抓取目录')
@@ -277,6 +279,8 @@ class ExporterWindow:
                 self.append(f'\n系统通知未能发送：{value}\n')
             else:
                 code, stopped = value
+                if self.task_kind == 'capture':
+                    set_dock_running(False)
                 self.progress.stop()
                 self.entry.configure(state='normal')
                 self.start_button.configure(state='normal')

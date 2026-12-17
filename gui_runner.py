@@ -67,6 +67,17 @@ def find_pdfs():
     raise RuntimeError('未找到 PDF Squeezer 命令行工具 pdfs，请先安装该工具。')
 
 
+PDF_COMPRESSION_PROFILE = Path('resources/pdf-squeezer-maximum.pdfscp')
+
+
+def compression_profile(root):
+    profile = (Path(root) / PDF_COMPRESSION_PROFILE).resolve()
+    if not profile.is_file() or profile.stat().st_size == 0:
+        raise RuntimeError('尚未配置最大压缩方案。请在 PDF Squeezer 中将最大压缩配置单独导出为：'
+                           f'\n{profile}\n配置文件应只包含这一个方案。')
+    return profile
+
+
 class TaskRunner:
     """One process at a time. All UI events are consumed on the Tk main thread."""
 
@@ -94,7 +105,9 @@ class TaskRunner:
         target = Path(pdf_path).resolve()
         if target.suffix.lower() != '.pdf' or not target.is_file():
             raise ValueError('刚导出的 PDF 文件不存在，请重新导出。')
-        self._launch([find_pdfs(), str(target), '--verbose', '--replace'], capture=False)
+        profile = compression_profile(self.root)
+        self._launch([find_pdfs(), str(target), '--profile', str(profile),
+                      '--verbose', '--replace'], capture=False)
 
     def _start(self, script, value, *, capture):
         command = [str(project_python(self.root)), '-u', str(self.root / script), value]

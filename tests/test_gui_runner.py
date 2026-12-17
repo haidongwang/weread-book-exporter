@@ -159,12 +159,23 @@ class RunnerTests(unittest.TestCase):
         tool.chmod(0o755)
         target = self.root / '中文 有空格;$(echo test).pdf'
         target.write_bytes(b'%PDF-test')
+        profile = self.root / 'resources/pdf-squeezer-maximum.pdfscp'
+        profile.parent.mkdir()
+        profile.write_bytes(b'test profile')
         with patch('gui_runner.find_pdfs', return_value=str(tool)):
             self.runner.start_compression(target)
         events = self.finish()
         import json
-        self.assertEqual(json.loads(events[0][1]), [str(target.resolve()), '--verbose', '--replace'])
+        self.assertEqual(json.loads(events[0][1]), [str(target.resolve()), '--profile', str(profile.resolve()), '--verbose', '--replace'])
         self.assertEqual(events[-1], ('done', (0, False)))
+
+    def test_missing_profile_does_not_launch_or_fall_back(self):
+        target = self.root / 'book.pdf'
+        target.write_bytes(b'%PDF-test')
+        with patch.object(self.runner, '_launch') as launch:
+            with self.assertRaisesRegex(RuntimeError, '尚未配置最大压缩方案'):
+                self.runner.start_compression(target)
+            launch.assert_not_called()
 
     def test_compression_rejects_a_missing_pdf(self):
         with self.assertRaises(ValueError):

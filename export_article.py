@@ -1,5 +1,6 @@
 """Export a WeRead public-account article through the browser."""
 import argparse
+import json
 import asyncio
 from base64 import b64encode
 from html import escape
@@ -49,6 +50,26 @@ ARTICLE_DOM = r"""() => {
             : image.dataset.src || image.dataset.original || image.currentSrc || image.src;
         node.setAttribute('src', safeUrl(src, true));
     });
+    // Capture compact colored labels before stripping source styles and classes.
+    const labels = new Map();
+    const sourceNodes = body.querySelectorAll('*');
+    clone.querySelectorAll('*').forEach((node, index) => {
+        if (!['SPAN', 'STRONG', 'B'].includes(node.tagName)) return;
+        const label = node.textContent.trim();
+        if (!label || [...label].length > 24 || node.querySelector('br, img')) return;
+        const source = sourceNodes[index];
+        const block = source.closest('p, section, div');
+        if (!block) return;
+        const prefix = document.createRange();
+        prefix.selectNodeContents(block);
+        prefix.setEndBefore(source);
+        if (prefix.toString().replace(/[\s\u200b\uFEFF]/g, '')) return;
+        const style = getComputedStyle(source);
+        const background = style.backgroundColor;
+        if (!background || background === 'transparent' || background === 'rgba(0, 0, 0, 0)'
+            || background === 'rgb(255, 255, 255)') return;
+        labels.set(node, {background, color: style.color, weight: style.fontWeight});
+    });
     clone.querySelectorAll('script,style,template,iframe,object,embed,form,button,[hidden],[aria-hidden="true"],.js_ad_link').forEach(node => node.remove());
     for (const node of clone.querySelectorAll('*')) {
         if (!tags.has(node.tagName)) {
@@ -60,6 +81,13 @@ ARTICLE_DOM = r"""() => {
                 || (node.tagName === 'A' && attr.name === 'href')
                 || (['TH', 'TD'].includes(node.tagName) && ['rowspan', 'colspan'].includes(attr.name));
             if (!allowed) node.removeAttribute(attr.name);
+        }
+        const labelStyle = labels.get(node);
+        if (labelStyle) {
+            node.classList.add('article-speaker-label');
+            node.style.backgroundColor = labelStyle.background;
+            node.style.color = labelStyle.color;
+            node.style.fontWeight = labelStyle.weight;
         }
         if (node.tagName === 'A') node.setAttribute('href', safeUrl(node.getAttribute('href'), false));
         if (node.tagName === 'IMG' && !node.getAttribute('src')) node.remove();
@@ -183,6 +211,10 @@ header {{ margin-bottom: 1.5em; break-after: avoid; }}
 h1 {{ font-size: 21pt; line-height: 1.35; margin: 0 0 .5em; }}
 .metadata {{ color: #595959; font-size: 10.5pt; }}
 main {{ column-count: 1; }}
+.article-speaker-label {{
+    padding-inline: .3em; margin-inline-end: .35em; white-space: nowrap;
+    print-color-adjust: exact; -webkit-print-color-adjust: exact;
+}}
 main :is(strong, b) {{ font-weight: 600; }}
 .cjk-space-before {{ margin-inline-start: 0.125em; }}
 .cjk-space-after {{ margin-inline-end: 0.125em; }}
@@ -352,6 +384,7 @@ def main():
     except (RuntimeError, OSError) as exc:
         parser.exit(1, f"导出失败：{exc}\n")
     print(f"已导出：{path}")
+    print("@weread-pdf " + json.dumps({"path": str(path.resolve())}, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

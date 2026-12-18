@@ -1,4 +1,6 @@
+from pathlib import Path
 import queue
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -12,6 +14,11 @@ class ArticlePanelTests(unittest.TestCase):
         ui.runner = Mock(running=False, stop_requested=False)
         ui.runner.events = queue.Queue()
         ui.started_at = None
+        ui.pending_pdf = None
+        ui.compress_target = None
+        ui.compress_button = Mock()
+        ui.compression = None
+        ui.compression_rate = None
         ui.url = Mock()
         ui.url.get.return_value = 'https://mp.weixin.qq.com/s/test'
         ui.status = Mock()
@@ -58,3 +65,26 @@ class ArticlePanelTests(unittest.TestCase):
         ui.runner.events.put(('done', (130, True)))
         ui.poll()
         ui.window.after.assert_not_called()
+
+    def test_only_successful_conversion_can_compress_its_pdf_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            target = root / 'output_articles' / '文章.pdf'
+            target.parent.mkdir()
+            target.write_bytes(b'x' * 1048576)
+            for code, stopped, allowed in [(1, False, False), (0, True, False), (0, False, True)]:
+                ui = self.make_panel()
+                ui.runner.root = root
+                ui.runner.events.put(('pdf', str(target)))
+                ui.runner.events.put(('done', (code, stopped)))
+                ui.poll()
+                self.assertEqual(ui.compress_target, target if allowed else None)
+            ui.compress_pdf()
+            ui.runner.start_compression.assert_called_once_with(target)
+            target.write_bytes(b'x' * 524288)
+            ui.runner.events.put(('log', 'Succesfully compressed file by 50 percent'))
+            ui.runner.events.put(('done', (0, False)))
+            ui.poll()
+            self.assertIn('50.00% (1.00M --> 0.50M)', ui.status.set.call_args.args[0])
+            ui.compress_pdf()
+            ui.runner.start_compression.assert_called_once_with(target)

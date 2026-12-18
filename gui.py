@@ -3,7 +3,6 @@
 from pathlib import Path
 import os
 import queue
-import re
 import subprocess
 import sys
 import time
@@ -11,7 +10,8 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 from tkinter.scrolledtext import ScrolledText
 
-from gui_runner import TaskRunner, parse_book_input, read_book_title
+from gui_runner import (TaskRunner, compression_result, parse_book_input,
+                        parse_compression_rate, read_book_title)
 from gui_article import ArticlePanel
 from time_format import format_elapsed
 from system_notifications import send_system_notification
@@ -268,9 +268,9 @@ class ExporterWindow:
             elif kind == 'log':
                 self.append(value)
                 if self.task_kind == 'compress':
-                    match = re.search(r'\bsucces{1,2}fully compressed file by\s+(\d+(?:\.\d+)?)\s+percent\b', value, re.I)
-                    if match and 0 <= float(match[1]) <= 100:
-                        self.compression_rate = float(match[1])
+                    rate = parse_compression_rate(value)
+                    if rate is not None:
+                        self.compression_rate = rate
                 if '【步骤 2/2】' in value and not self.runner.stop_requested:
                     self.phase = '正在导出 PDF'
                 elif '[进度 第' in value and not self.runner.stop_requested:
@@ -291,24 +291,8 @@ class ExporterWindow:
                     self.compress_target = self.pending_pdf
                     self.compress_button.configure(state='normal')
                 if self.task_kind == 'compress':
-                    self.phase = ('压缩已停止 · 请检查日志' if stopped else
-                                  '压缩完成 · PDF 已替换' if code == 0 else
-                                  f'压缩失败（退出码 {code}）· 请查看日志')
-                    if code == 0 and not stopped:
-                        rate = self.compression_rate
-                        size_change = ''
-                        if self.compression_file is not None and self.compression_before is not None:
-                            try:
-                                compressed_size = self.compression_file.stat().st_size
-                            except OSError:
-                                pass
-                            else:
-                                size_change = f' ({self.compression_before / 1048576:.2f}M --> {compressed_size / 1048576:.2f}M)'
-                                if rate is None and self.compression_before > 0:
-                                    rate = (1 - compressed_size / self.compression_before) * 100
-                        if rate is not None:
-                            self.phase += f' · 压缩率 {rate:.2f}%'
-                        self.phase += size_change
+                    self.phase = compression_result(
+                        code, stopped, self.compression_file, self.compression_before, self.compression_rate)
                 else:
                     self.phase = ('已停止 · 已保存内容保留，可用相同 ID 续抓' if stopped else
                                   '完成 · PDF 已保存到输出目录' if code == 0 else

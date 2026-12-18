@@ -78,6 +78,34 @@ def compression_profile(root):
     return profile
 
 
+def parse_compression_rate(log):
+    match = re.search(r'\bsucces{1,2}fully compressed file by\s+(\d+(?:\.\d+)?)\s+percent\b', log, re.I)
+    if match and 0 <= float(match[1]) <= 100:
+        return float(match[1])
+    return None
+
+
+def compression_result(code, stopped, target, before, rate):
+    status = ('压缩已停止 · 请检查日志' if stopped else
+                  '压缩完成 · PDF 已替换' if code == 0 else
+                  f'压缩失败（退出码 {code}）· 请查看日志')
+    if code == 0 and not stopped:
+        size_change = ''
+        if target is not None and before is not None:
+            try:
+                compressed_size = target.stat().st_size
+            except OSError:
+                pass
+            else:
+                size_change = f' ({before / 1048576:.2f}M --> {compressed_size / 1048576:.2f}M)'
+                if rate is None and before > 0:
+                    rate = (1 - compressed_size / before) * 100
+        if rate is not None:
+            status += f' · 压缩率 {rate:.2f}%'
+        status += size_change
+    return status
+
+
 class TaskRunner:
     """One process at a time. All UI events are consumed on the Tk main thread."""
 

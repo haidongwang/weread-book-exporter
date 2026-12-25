@@ -19,6 +19,8 @@ OUTPUT_DIR = Path(__file__).resolve().parent / "output_articles"
 LATIN_FONT_DIR = Path(__file__).resolve().parent / "assets" / "source-serif-4"
 ARTICLE_HOSTS = {"weread.qq.com", "mp.weixin.qq.com"}
 ARTICLE_WAIT_SECONDS = 30
+PUBLIC_ARTICLE_NAVIGATION_TIMEOUT_MS = 120_000
+ARTICLE_PRINT_LOAD_TIMEOUT_MS = 120_000
 ARTICLE_DOM = r"""() => {
     const visible = node => node && node.getClientRects().length > 0;
     const find = selectors => {
@@ -309,7 +311,9 @@ async def read_weread_article(playwright, url):
 async def read_public_article(browser, url):
     page = await browser.new_page()
     try:
-        response = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        response = await page.goto(
+            url, wait_until="domcontentloaded", timeout=PUBLIC_ARTICLE_NAVIGATION_TIMEOUT_MS
+        )
         if response and not response.ok:
             raise RuntimeError(f"公众号原文打开失败（HTTP {response.status}）。")
         article = await find_article(lambda: [page], timeout=ARTICLE_WAIT_SECONDS)
@@ -327,11 +331,15 @@ async def render_article_pdf(browser, article, target, *, markdown_base=None):
         with TemporaryDirectory(dir=target.parent) as temp:
             document = print_document(article, markdown_base=markdown_base)
             if markdown_base is None:
-                await page.set_content(document, wait_until="load", timeout=60000)
+                await page.set_content(
+                    document, wait_until="load", timeout=ARTICLE_PRINT_LOAD_TIMEOUT_MS
+                )
             else:
                 source_html = Path(temp) / "document.html"
                 source_html.write_text(document, encoding="utf-8")
-                await page.goto(source_html.as_uri(), wait_until="load", timeout=60000)
+                await page.goto(
+                    source_html.as_uri(), wait_until="load", timeout=ARTICLE_PRINT_LOAD_TIMEOUT_MS
+                )
                 await page.locator("main p:not(:has(img))").evaluate_all(r"""paragraphs => {
                     for (const p of paragraphs) {
                         if (!p.closest('figcaption, li, td, th') && /^[\s\u200b]*[“‘「『]/u.test(p.textContent)) {

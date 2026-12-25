@@ -25,6 +25,7 @@ import time
 import urllib.request
 from urllib.parse import urlsplit
 from time_format import format_elapsed
+from cover_assets import save_best_cover
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 
@@ -705,7 +706,8 @@ async def filter_transparent_images(page, images, cache):
 
 
 def norm(s):
-    return re.sub(r"[\s\u200b\ufeff\u3000\-_:：,，、.·]+", "", s or "")
+    # The catalog and the reader can use different glyphs for the same ellipsis.
+    return re.sub(r"[\s\u200b\ufeff\u3000\-_:：,，、.·]+", "", (s or "").replace("⋯", "…"))
 
 
 def size_of(f):
@@ -1162,6 +1164,27 @@ def untitled_front_boundary(lines, images, centered_copyright):
     first_y = min(line["viewport_y"] for line in lines)
     preceding = [image["top"] for image in images if image["top"] < first_y]
     return min(preceding) if preceding else None
+
+
+def image_only_front_starts(content, copyright_blocks, next_title):
+    """Recognize an illustrated front page after the copyright closing line."""
+    if next_title not in {"文前", "插图", "文前插图"} or not content:
+        return False
+    if any(not is_image for is_image, _ in content):
+        return False
+    first = content[0][1]
+    if first.get("bottom", 0) - first.get("top", 0) < 300:
+        return False
+    if not copyright_blocks or copyright_blocks[-1].get("type") != "line":
+        return False
+    closing = copyright_blocks[-1].get("text", "")
+    if not re.search(r"版权所有.{0,6}侵权必究", closing):
+        return False
+    return sum(
+        block.get("type") == "line"
+        and bool(re.match(r"^(?:书名|作者|出版时间|出品时间|出版社|ISBN)[：:]", block.get("text", "")))
+        for block in copyright_blocks
+    ) >= 2
 
 
 def combine_catalog_heading_lines(lines, catalog, index):
@@ -1818,10 +1841,13 @@ async def main(book_id_or_url, force=False, metadata_only=False):
         # 抓取完整的书籍元数据与原版高清封面
         book_meta = await page.evaluate("""() => {
             let info = (window.__INITIAL_STATE__ && window.__INITIAL_STATE__.reader && window.__INITIAL_STATE__.reader.bookInfo) || {};
+            const ogTitle = document.querySelector('meta[property="og:title"]')?.content?.trim();
+            const ogCover = ogTitle && ogTitle === info.title?.trim()
+                ? document.querySelector('meta[property="og:image"]')?.content : '';
             return {
                 title: info.title || document.title.replace(' - 微信读书', '').trim(),
                 author: info.author || '',
-                cover: info.cover || '',
+                cover: ogCover || info.cover || '',
                 intro: info.intro || '',
                 publisher: info.publisher || ''
             };
@@ -1852,17 +1878,14 @@ async def main(book_id_or_url, force=False, metadata_only=False):
         cover_url = book_meta.get("cover")
         cover_saved = False
         if cover_url and not conflict:
-            cover_path = os.path.join(book_dir, "cover.jpg")
             try:
-                req = urllib.request.Request(cover_url, headers={"Referer": "https://weread.qq.com/", "User-Agent": "Mozilla/5.0"})
-                raw = urllib.request.urlopen(req, timeout=15).read()
-                if len(raw) > 500:
-                    with open(cover_path, "wb") as f:
-                        f.write(raw)
+                saved = await asyncio.to_thread(save_best_cover, cover_url, os.path.join(book_dir, "cover.jpg"))
+                if saved:
+                    book_meta["cover"], (width, height) = saved
                     cover_saved = True
-                    print("🖼️ 原版高清封面下载完成")
-            except Exception as e:
-                print(f"⚠️ 封面下载跳过: {e}")
+                    print(f"🖼️ 封面已下载（{width} × {height}）")
+            except OSError as exc:
+                print(f"⚠️ 封面保存失败: {exc}")
 
         book_meta["cover_available"] = cover_saved
         meta_file = os.path.join(book_dir, "meta.json")
@@ -2091,7 +2114,15 @@ async def main(book_id_or_url, force=False, metadata_only=False):
                     first_body = semantic_front_matter_line(
                         lines, buf, catalog[copyright_entries[0] + 1]
                     )
-                if ((first_body is not None or boundary is not None)
+                image_front = (
+                    cur_title == "版权信息"
+                    and len(copyright_entries) == 1
+                    and catalog_index == copyright_entries[0]
+                    and catalog_index + 1 < len(catalog)
+                    and not any(text_side == side for text_side, _ in text_signatures)
+                    and image_only_front_starts(content, buf, catalog[catalog_index + 1])
+                )
+                if ((first_body is not None or boundary is not None or image_front)
                         and len(copyright_entries) == 1
                         and copyright_entries[0] + 1 < len(catalog)):
                     next_title = catalog[copyright_entries[0] + 1]

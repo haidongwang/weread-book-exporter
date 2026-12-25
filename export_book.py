@@ -20,6 +20,7 @@ from playwright.async_api import async_playwright
 
 from crawl_weread import norm, wrapped_line_separator
 from image_assets import require_complete_images
+from cover_assets import save_best_cover
 
 if sys.platform == "win32":
     try:
@@ -884,6 +885,19 @@ async def main(book_id_or_url, batch_pdf=False):
             author = m.get("author", "")
             intro = m.get("intro", "")
             cover_available = m.get("cover_available", True)
+        cover_url = m.get("cover")
+        if cover_available and cover_url:
+            try:
+                saved = await asyncio.to_thread(
+                    save_best_cover, cover_url, Path(root) / "cover.jpg", upgrade_only=True)
+                if saved:
+                    m["cover"], (width, height) = saved
+                    updated = Path(meta_path + ".tmp")
+                    updated.write_text(json.dumps(m, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    updated.replace(meta_path)
+                    print(f"🖼️ 封面已更新（{width} × {height}）", flush=True)
+            except OSError as exc:
+                print(f"⚠️ 封面更新失败: {exc}", flush=True)
 
     print(f"\n📦 开始导出 PDF: 《{title}》")
     try:

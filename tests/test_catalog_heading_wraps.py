@@ -22,6 +22,13 @@ class CatalogHeadingWrapTests(unittest.TestCase):
     def test_resume_current_title_is_also_combined(self):
         self.assertEqual(combine_catalog_heading_lines(self.rows, self.catalog, 5)[0]['text'], TITLE)
 
+    def test_reader_and_catalog_ellipsis_match_in_split_heading(self):
+        catalog = ['42 上一章', '43 “春桥同志说⋯⋯”', '44 边城的欢乐']
+        reader_title = '“春桥同志说……”'
+        index = advance_catalog(catalog, 0, reader_title, 'title', '43')
+        self.assertEqual(index, 1)
+        self.assertIsNone(catalog_gap(catalog, index, '边城的欢乐', 'title', '44'))
+
     def test_body_or_unrelated_title_is_never_swallowed(self):
         rows = [self.rows[0], dict(text=PARTS[1], cls='js'), *self.rows[2:]]
         self.assertEqual(combine_catalog_heading_lines(rows, self.catalog, 4), rows)

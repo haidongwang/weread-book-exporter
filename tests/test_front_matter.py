@@ -1,5 +1,5 @@
 import unittest
-from crawl_weread import semantic_front_matter_line
+from crawl_weread import image_only_front_starts, semantic_front_matter_line
 
 
 def line(text):
@@ -17,6 +17,17 @@ class FrontMatterTests(unittest.TestCase):
     def test_same_spread_without_geometry(self):
         rows = self.legal + self.quote
         self.assertIs(semantic_front_matter_line(rows, [], '文前'), self.quote[0])
+
+    def test_image_only_front_after_completed_copyright(self):
+        copyright_blocks = [dict(row, type='line') for row in self.legal]
+        plate = (True, {'top': 186, 'bottom': 718})
+        self.assertTrue(image_only_front_starts([plate], copyright_blocks, '文前'))
+        self.assertFalse(image_only_front_starts([plate], copyright_blocks[:-1], '文前'))
+        self.assertFalse(image_only_front_starts([plate], copyright_blocks, '自序'))
+        self.assertFalse(image_only_front_starts(
+            [(True, {'top': 186, 'bottom': 240})], copyright_blocks, '文前'))
+        self.assertFalse(image_only_front_starts(
+            [plate, (False, self.quote[0])], copyright_blocks, '文前'))
 
     def test_copyright_in_previous_spread(self):
         self.assertIs(semantic_front_matter_line(self.quote, self.legal, '文前'), self.quote[0])
